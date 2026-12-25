@@ -1,7 +1,8 @@
 import { ref } from 'vue'
 
+import { isReference, resolveSchema } from '@/lib/schema'
 import { blankSecrets, isSecretKey } from '@/lib/tryItToken'
-import type { ParameterObject, SchemaObject } from '@/types/openapi'
+import type { OpenApiDocument, ParameterObject, ReferenceObject, SchemaObject } from '@/types/openapi'
 
 const STORAGE_KEY = 'api-dock:try-it'
 
@@ -20,12 +21,16 @@ export interface TryItOperationInputs {
   body: string
 }
 
-interface TryItSessionState {
-  identity: string
+interface ApiTargetState {
   selectedProfileId: string
   selectedServer: string
   serverVariables: Record<string, string>
   plainBaseUrl: string
+}
+
+interface TryItSessionState extends ApiTargetState {
+  identity: string
+  apis?: Record<string, ApiTargetState>
 }
 
 /**
@@ -44,12 +49,16 @@ interface TryItDraftState {
   operations: Record<string, TryItOperationInputs>
 }
 
-const DEFAULT_STATE: TryItSessionState = {
-  identity: '',
+const EMPTY_TARGET: ApiTargetState = {
   selectedProfileId: '',
   selectedServer: '',
   serverVariables: {},
   plainBaseUrl: '',
+}
+
+const DEFAULT_STATE: TryItSessionState = {
+  identity: '',
+  ...EMPTY_TARGET,
 }
 
 /**
@@ -72,6 +81,15 @@ const initialState = storedState()
 
 const initialDrafts = storedDrafts()
 
+let activeSessionApi = ''
+let perApiTargets: Record<string, ApiTargetState> = { ...(initialState.apis ?? {}) }
+let rootTargetState: ApiTargetState = {
+  selectedProfileId: initialState.selectedProfileId,
+  selectedServer: initialState.selectedServer,
+  serverVariables: { ...initialState.serverVariables },
+  plainBaseUrl: initialState.plainBaseUrl,
+}
+
 export const selectedProfileId = ref(initialState.selectedProfileId)
 // The server template the reader picked, stored as its own url so a spec that reorders
 // its servers cannot silently move the request to a different host.
@@ -83,6 +101,52 @@ export const plainBaseUrl = ref(initialState.plainBaseUrl)
 // the request the reader composed, never a credential — the credential lives in the
 // server-side profile and only its masked hint is ever visible to this module.
 export const operationInputs = ref<Record<string, TryItOperationInputs>>(initialDrafts.operations)
+
+function snapshotActiveTarget(): void {
+  const current: ApiTargetState = {
+    selectedProfileId: selectedProfileId.value,
+    selectedServer: selectedServer.value,
+    serverVariables: { ...serverVariables.value },
+    plainBaseUrl: plainBaseUrl.value,
+  }
+
+  if (activeSessionApi === '') {
+    rootTargetState = current
+  } else if (
+    current.selectedProfileId === ''
+    && current.selectedServer === ''
+    && Object.keys(current.serverVariables).length === 0
+    && current.plainBaseUrl === ''
+  ) {
+    delete perApiTargets[activeSessionApi]
+  } else {
+    perApiTargets[activeSessionApi] = current
+  }
+}
+
+/**
+ * Scopes `selectedProfileId`, `selectedServer`, `serverVariables`, and `plainBaseUrl`
+ * to the active API surface so logging into `v1` never redirects `v2` requests to
+ * `v1`'s base URL or profile. Pass `''` (or `undefined`) for the default API surface.
+ */
+export function setActiveSessionApi(api?: string): void {
+  const normalized = api?.trim() ?? ''
+  if (normalized === activeSessionApi) {
+    return
+  }
+
+  snapshotActiveTarget()
+  activeSessionApi = normalized
+
+  const next = normalized === ''
+    ? rootTargetState
+    : (perApiTargets[normalized] ?? EMPTY_TARGET)
+
+  selectedProfileId.value = next.selectedProfileId
+  selectedServer.value = next.selectedServer
+  serverVariables.value = { ...next.serverVariables }
+  plainBaseUrl.value = next.plainBaseUrl
+}
 
 /**
  * Which account this browser's stored state belongs to. An opaque stamp the server
@@ -134,14 +198,21 @@ export function setSelectedProfileId(profileId: string): void {
  * caller targets), or is removed when the caller does not know it. Then `next` applies its
  * own values, its base URL even when the document declares servers: otherwise the
  * environment the credential was saved for would be quietly ignored.
+ *
+ * `api` names the surface whose target changes. It defaults to the one on screen; a
+ * caller that started on another surface (a profile save still pending when the reader
+ * switched API) passes that one, so its credential and base URL never land on the
+ * surface the reader moved to.
  */
 export function switchProfile(
   next: ProfileTarget | undefined,
   previous: ProfileTarget | undefined,
   variableDefaults: Readonly<Record<string, string>>,
+  api: string = activeSessionApi,
 ): void {
-  const variables = { ...serverVariables.value }
-  let baseUrl = plainBaseUrl.value
+  const target = targetOf(api)
+  const variables = { ...target.serverVariables }
+  let baseUrl = target.plainBaseUrl
 
   if (previous && previous.id !== next?.id) {
     const nextVariables = next?.server_variables ?? {}
@@ -161,7 +232,7 @@ export function switchProfile(
     if (
       previous.base_url !== ''
       && (next?.base_url ?? '') === ''
-      && baseUrl === previous.base_url
+      && normalizeTargetBaseUrl(baseUrl) === normalizeTargetBaseUrl(previous.base_url)
     ) {
       baseUrl = ''
     }
@@ -171,10 +242,51 @@ export function switchProfile(
     baseUrl = next.base_url
   }
 
-  selectedProfileId.value = next?.id ?? ''
-  serverVariables.value = { ...variables, ...(next?.server_variables ?? {}) }
-  plainBaseUrl.value = baseUrl
+  const updated: ApiTargetState = {
+    ...target,
+    selectedProfileId: next?.id ?? '',
+    serverVariables: { ...variables, ...(next?.server_variables ?? {}) },
+    plainBaseUrl: baseUrl,
+  }
+
+  if (api === activeSessionApi) {
+    selectedProfileId.value = updated.selectedProfileId
+    serverVariables.value = updated.serverVariables
+    plainBaseUrl.value = updated.plainBaseUrl
+  } else if (api === '') {
+    rootTargetState = updated
+  } else {
+    perApiTargets[api] = updated
+  }
+
   persistPreferences()
+}
+
+/** The API surface the live target refs belong to right now (`''` is the default one). */
+export function currentSessionApi(): string {
+  return activeSessionApi
+}
+
+/** The profile selected on `api`, whether or not that surface is the one on screen. */
+export function selectedProfileIdOf(api: string): string {
+  return targetOf(api).selectedProfileId
+}
+
+function targetOf(api: string): ApiTargetState {
+  if (api === activeSessionApi) {
+    return {
+      selectedProfileId: selectedProfileId.value,
+      selectedServer: selectedServer.value,
+      serverVariables: serverVariables.value,
+      plainBaseUrl: plainBaseUrl.value,
+    }
+  }
+
+  return api === '' ? rootTargetState : (perApiTargets[api] ?? EMPTY_TARGET)
+}
+
+function normalizeTargetBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '')
 }
 
 export function setSelectedServer(serverUrl: string): void {
@@ -226,17 +338,21 @@ export function storedOperationInputs(operationKey: string): TryItOperationInput
  * Header parameters go as a class — an api key, a bearer value and a signed hash all
  * arrive that way, and none of them belongs in web storage. The body keeps every field
  * but its credentials, which restore empty: a login form comes back with the email
- * filled in and only the password left to retype.
+ * filled in and only the password left to retype. `schemaSecretNames` — the fields the
+ * body schema marks, from `bodySecretNames` — are credentials here too, besides the
+ * names `blankSecrets` knows on its own.
  */
 export function classifyInputs(
   inputs: TryItOperationInputs,
   parameters: readonly ParameterObject[],
   securitySchemes: unknown,
+  schemaSecretNames: ReadonlySet<string> = new Set(),
+  document?: OpenApiDocument,
 ): TryItOperationInputs {
   const apiKeys = apiKeyNames(securitySchemes)
   const secretKeys = new Set(
     parameters
-      .filter((parameter) => isSecretParameter(parameter, apiKeys))
+      .filter((parameter) => isSecretParameter(parameter, apiKeys, document))
       .map((parameter) => `${parameter.in}:${parameter.name}`),
   )
 
@@ -248,30 +364,121 @@ export function classifyInputs(
       Object.entries(inputs.parameters)
         .filter(([key]) => !key.startsWith('header:') && !secretKeys.has(key)),
     ),
-    body: blankSecrets(inputs.body),
+    body: blankSecrets(inputs.body, schemaSecretNames),
   }
 }
 
-function isSecretParameter(parameter: ParameterObject, apiKeys: ReadonlySet<string>): boolean {
-  const schema = parameterSchema(parameter)
+/**
+ * The property names a request-body schema marks as credentials (`format: password` or
+ * `writeOnly`), at any depth: nested objects, array items, map values and union variants.
+ * Pure, and name-based like `blankSecrets` — a name marked anywhere is emptied wherever
+ * it appears, which errs toward storing less.
+ *
+ * Each `$ref` is walked once: the names under a component are the same wherever it is
+ * reached from, and that is also what ends a self-referencing schema.
+ */
+export function bodySecretNames(
+  schema: SchemaObject | ReferenceObject | undefined,
+  document: OpenApiDocument,
+): Set<string> {
+  const names = new Set<string>()
+  // A `$ref` by its pointer, an inline schema by identity: either is walked once.
+  const walked = new Set<unknown>()
+
+  const walk = (candidate: SchemaObject | ReferenceObject | undefined): void => {
+    if (candidate === undefined || !isRecord(candidate)) {
+      return
+    }
+
+    // A pure `$ref` is walked once by pointer; one carrying OAS 3.1 sibling keys is
+    // distinct from the bare target and is tracked by its own object identity.
+    const identity = isReference(candidate) && Object.keys(candidate).length === 1
+      ? candidate.$ref
+      : candidate
+
+    if (walked.has(identity)) {
+      return
+    }
+
+    walked.add(identity)
+
+    const resolved = resolveSchema(candidate, document)
+
+    if (resolved === undefined) {
+      return
+    }
+
+    for (const [name, property] of Object.entries(resolved.properties ?? {})) {
+      if (isMarkedSecret(property, document)) {
+        names.add(name)
+      }
+
+      walk(property)
+    }
+
+    walk(resolved.items)
+
+    if (typeof resolved.additionalProperties === 'object') {
+      walk(resolved.additionalProperties)
+    }
+
+    for (const variant of [...(resolved.anyOf ?? []), ...(resolved.oneOf ?? [])]) {
+      walk(variant)
+    }
+  }
+
+  walk(schema)
+
+  return names
+}
+
+/** A nullable credential is usually written as a union (`anyOf: [{format: password},
+ * {type: null}]`), so a marked variant marks the property as well. */
+function isMarkedSecret(schema: SchemaObject | ReferenceObject, document: OpenApiDocument): boolean {
+  const resolved = resolveSchema(schema, document)
+
+  if (resolved === undefined) {
+    return false
+  }
+
+  const variants = [...(resolved.anyOf ?? []), ...(resolved.oneOf ?? [])]
+    .map((variant) => resolveSchema(variant, document))
+
+  return [resolved, ...variants].some(
+    (target) => target?.format === 'password' || target?.writeOnly === true,
+  )
+}
+
+export function isSecretParameter(
+  parameter: ParameterObject,
+  apiKeys: ReadonlySet<string>,
+  document?: OpenApiDocument,
+): boolean {
+  const secretBySchema = document !== undefined
+    ? parameter.schema !== undefined && isMarkedSecret(parameter.schema, document)
+    : isInlineSecretSchema(parameter.schema)
 
   return parameter.in === 'header'
-    || schema?.format === 'password'
-    || schema?.writeOnly === true
+    || secretBySchema
     // A declared api key travels as a plain parameter; the scheme is what names it.
     || apiKeys.has(parameter.name)
     || isSecretKey(parameter.name)
 }
 
-/** A `$ref` schema is left unresolved on purpose: nothing here needs to follow it, and
- * an unreadable schema only means the name check below decides alone. */
-function parameterSchema(parameter: ParameterObject): SchemaObject | undefined {
-  return parameter.schema !== undefined && !('$ref' in parameter.schema)
-    ? parameter.schema
-    : undefined
+function isInlineSecretSchema(schema: SchemaObject | ReferenceObject | undefined): boolean {
+  if (schema === undefined || isReference(schema)) {
+    return false
+  }
+
+  const variants = [...(schema.anyOf ?? []), ...(schema.oneOf ?? [])]
+    .filter((variant): variant is SchemaObject => !isReference(variant))
+
+  return [schema, ...variants].some(
+    (target) => target.format === 'password' || target.writeOnly === true,
+  )
 }
 
-function apiKeyNames(securitySchemes: unknown): ReadonlySet<string> {
+export function apiKeyNames(securitySchemes: unknown): ReadonlySet<string> {
   const names = new Set<string>()
 
   if (!isRecord(securitySchemes)) {
@@ -337,18 +544,68 @@ export function discardMissingProfile(
   variableDefaults: Readonly<Record<string, string>> = {},
 ): void {
   const id = selectedProfileId.value
+  let changedInactive = false
+
+  const pruneTarget = (target: ApiTargetState): ApiTargetState => {
+    if (target.selectedProfileId === '' || profileIds.includes(target.selectedProfileId)) {
+      return target
+    }
+
+    changedInactive = true
+    const lost = known.find((profile) => profile.id === target.selectedProfileId)
+    const nextVars = { ...target.serverVariables }
+
+    if (lost) {
+      for (const [name, value] of Object.entries(lost.server_variables ?? {})) {
+        if (nextVars[name] === value) {
+          delete nextVars[name]
+        }
+      }
+    }
+
+    const nextBaseUrl =
+      lost
+      && lost.base_url !== ''
+      && normalizeTargetBaseUrl(target.plainBaseUrl) === normalizeTargetBaseUrl(lost.base_url)
+        ? ''
+        : target.plainBaseUrl
+
+    return {
+      ...target,
+      selectedProfileId: '',
+      serverVariables: nextVars,
+      plainBaseUrl: nextBaseUrl,
+    }
+  }
+
+  if (activeSessionApi !== '') {
+    rootTargetState = pruneTarget(rootTargetState)
+  }
+
+  for (const [apiKey, target] of Object.entries(perApiTargets)) {
+    if (apiKey === activeSessionApi) {
+      continue
+    }
+
+    perApiTargets[apiKey] = pruneTarget(target)
+  }
 
   if (id !== '' && !profileIds.includes(id)) {
     switchProfile(undefined, known.find((profile) => profile.id === id), variableDefaults)
+  } else if (changedInactive) {
+    persistPreferences()
   }
 }
 
 export function resetTryItSession(): void {
+  activeSessionApi = ''
   resetPreferences()
   resetDrafts()
 }
 
 function resetPreferences(): void {
+  rootTargetState = { ...EMPTY_TARGET, serverVariables: {} }
+  perApiTargets = {}
   selectedProfileId.value = DEFAULT_STATE.selectedProfileId
   selectedServer.value = DEFAULT_STATE.selectedServer
   serverVariables.value = {}
@@ -374,6 +631,21 @@ function storedIdentity(storage: Storage | undefined, key: string): string | nul
     : null
 }
 
+function parseApiTargetState(candidate: unknown): ApiTargetState {
+  if (!isRecord(candidate)) {
+    return { ...EMPTY_TARGET, serverVariables: {} }
+  }
+
+  return {
+    selectedProfileId: typeof candidate.selectedProfileId === 'string'
+      ? candidate.selectedProfileId
+      : '',
+    selectedServer: typeof candidate.selectedServer === 'string' ? candidate.selectedServer : '',
+    serverVariables: stringRecord(candidate.serverVariables),
+    plainBaseUrl: typeof candidate.plainBaseUrl === 'string' ? candidate.plainBaseUrl : '',
+  }
+}
+
 function storedState(): TryItSessionState {
   const candidate = readEnvelope(localStore(), STORAGE_KEY)
 
@@ -381,14 +653,19 @@ function storedState(): TryItSessionState {
     return { ...DEFAULT_STATE, serverVariables: {} }
   }
 
+  const apis: Record<string, ApiTargetState> = {}
+  if (isRecord(candidate.apis)) {
+    for (const [apiKey, rawTarget] of Object.entries(candidate.apis)) {
+      if (apiKey !== '' && isRecord(rawTarget)) {
+        apis[apiKey] = parseApiTargetState(rawTarget)
+      }
+    }
+  }
+
   return {
     identity: typeof candidate.identity === 'string' ? candidate.identity : '',
-    selectedProfileId: typeof candidate.selectedProfileId === 'string'
-      ? candidate.selectedProfileId
-      : '',
-    selectedServer: typeof candidate.selectedServer === 'string' ? candidate.selectedServer : '',
-    serverVariables: stringRecord(candidate.serverVariables),
-    plainBaseUrl: typeof candidate.plainBaseUrl === 'string' ? candidate.plainBaseUrl : '',
+    ...parseApiTargetState(candidate),
+    ...(Object.keys(apis).length > 0 ? { apis } : {}),
   }
 }
 
@@ -406,13 +683,29 @@ function storedDrafts(): TryItDraftState {
 }
 
 function persistPreferences(): void {
-  write(localStore(), STORAGE_KEY, {
+  snapshotActiveTarget()
+
+  const nonEmptyApis = Object.fromEntries(
+    Object.entries(perApiTargets).filter(([, target]) => {
+      return (
+        target.selectedProfileId !== ''
+        || target.selectedServer !== ''
+        || Object.keys(target.serverVariables).length > 0
+        || target.plainBaseUrl !== ''
+      )
+    }),
+  )
+
+  const envelope: TryItSessionState = {
     identity: boundIdentity,
-    selectedProfileId: selectedProfileId.value,
-    selectedServer: selectedServer.value,
-    serverVariables: serverVariables.value,
-    plainBaseUrl: plainBaseUrl.value,
-  } satisfies TryItSessionState)
+    selectedProfileId: rootTargetState.selectedProfileId,
+    selectedServer: rootTargetState.selectedServer,
+    serverVariables: rootTargetState.serverVariables,
+    plainBaseUrl: rootTargetState.plainBaseUrl,
+    ...(Object.keys(nonEmptyApis).length > 0 ? { apis: nonEmptyApis } : {}),
+  }
+
+  write(localStore(), STORAGE_KEY, envelope)
 }
 
 function persistDrafts(): void {

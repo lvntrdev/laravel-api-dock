@@ -1130,3 +1130,118 @@ it('passes a configured proxy through to the outbound request', function (): voi
         // is the InvalidArgumentException every try-it request failed with.
         ->and($captured['curl'] ?? [])->not->toHaveKey(CURLOPT_PROXY);
 });
+
+/*
+|--------------------------------------------------------------------------
+| Multipart bodies
+|--------------------------------------------------------------------------
+*/
+
+it('does not send a multipart part whose name or filename could break its header', function (string $key, string $value): void {
+    Http::fake();
+
+    $file = ['name' => 'avatar', 'filename' => 'avatar.png', 'content_type' => 'image/png', 'data' => base64_encode('dummy')];
+    $file[$key] = $value;
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_files' => [$file],
+    ])->assertStatus(422);
+
+    Http::assertNothingSent();
+})->with([
+    'crlf in name' => ['name', "avatar\r\nX-Injected: 1"],
+    'quote in name' => ['name', 'avatar"; filename="x'],
+    'crlf in filename' => ['filename', "a.png\r\nX-Injected: 1"],
+    'quote in filename' => ['filename', 'a".png'],
+    'nul in filename' => ['filename', "a\0.png"],
+    'trailing backslash in name' => ['name', 'avatar\\'],
+    'backslash in filename' => ['filename', 'C:\\fakepath\\a.png'],
+    'content type with a newline' => ['content_type', "image/png\nX-Injected: 1"],
+    'content type without a subtype' => ['content_type', 'image'],
+]);
+
+it('does not send a multipart field whose name could break its header', function (): void {
+    Http::fake();
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_fields' => [['name' => "title\r\nX-Injected: 1", 'value' => 'dummy']],
+    ])->assertStatus(422);
+
+    Http::assertNothingSent();
+});
+
+it('does not send a multipart file that is not valid base64', function (): void {
+    Http::fake();
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_files' => [['name' => 'avatar', 'filename' => 'a.png', 'content_type' => 'image/png', 'data' => '***not-base64***']],
+    ])->assertStatus(422);
+
+    Http::assertNothingSent();
+});
+
+it('does not send a built multipart body over the configured request cap', function (): void {
+    config()->set('api-dock.try_it.max_request_bytes', 256);
+
+    Http::fake();
+
+    // 200 raw bytes: under the cap on its own, over it once the part headers are added.
+    $response = $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_files' => [['name' => 'avatar', 'filename' => 'a.bin', 'content_type' => 'application/octet-stream', 'data' => base64_encode(str_repeat('a', 200))]],
+    ]);
+
+    $response->assertStatus(422);
+
+    expect((string) $response->json('message'))->toContain('exceeds');
+
+    Http::assertNothingSent();
+});
+
+it('does not send more than ten multipart files', function (): void {
+    Http::fake();
+
+    $file = ['name' => 'f', 'filename' => 'f.txt', 'content_type' => 'text/plain', 'data' => base64_encode('dummy')];
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_files' => array_fill(0, 11, $file),
+    ])->assertStatus(422);
+
+    Http::assertNothingSent();
+});
+
+it('rejects an oversized base64 multipart file before decoding it', function (): void {
+    config()->set('api-dock.try_it.max_request_bytes', 128);
+
+    Http::fake();
+
+    // Intentionally malformed tail after an oversized prefix: pre-decode length gating
+    // must reject with the size cap message rather than running base64_decode on it.
+    $oversized = str_repeat('QUFB', 200).'***';
+
+    $response = $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_files' => [['name' => 'avatar', 'filename' => 'a.bin', 'content_type' => 'application/octet-stream', 'data' => $oversized]],
+    ]);
+
+    $response->assertStatus(422);
+    expect((string) $response->json('message'))->toContain('exceeds');
+
+    Http::assertNothingSent();
+});

@@ -54,7 +54,8 @@ final class SpecReader
      *     path: string,
      *     method: string,
      *     operation: array<array-key, mixed>,
-     *     pathParameters: list<mixed>
+     *     pathParameters: list<mixed>,
+     *     pathServers: list<mixed>
      * }>
      */
     public function operations(): array
@@ -64,6 +65,7 @@ final class SpecReader
         foreach (self::objectMap($this->document['paths'] ?? null) as $path => $pathItemValue) {
             $pathItem = self::objectMap($pathItemValue);
             $pathParameters = self::listValue($pathItem['parameters'] ?? null);
+            $pathServers = self::listValue($pathItem['servers'] ?? null);
 
             foreach ($pathItem as $method => $operationValue) {
                 if (! in_array($method, self::HTTP_METHODS, true) || ! is_array($operationValue)) {
@@ -75,6 +77,7 @@ final class SpecReader
                     'method' => (string) $method,
                     'operation' => self::objectMap($operationValue),
                     'pathParameters' => $pathParameters,
+                    'pathServers' => $pathServers,
                 ];
             }
         }
@@ -210,6 +213,10 @@ final class SpecReader
      */
     public static function objectMap(mixed $value): array
     {
+        if ($value instanceof stdClass) {
+            $value = get_object_vars($value);
+        }
+
         if (! is_array($value)) {
             return [];
         }

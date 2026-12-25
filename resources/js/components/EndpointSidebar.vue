@@ -1,22 +1,51 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import { changelogOpen, openChangelog, openSettings, settingsOpen } from '@/lib/appView'
+import {
+  auditOpen,
+  changelogOpen,
+  diffOpen,
+  modelsOpen,
+  openAudit,
+  openChangelog,
+  openDiff,
+  openModels,
+  openSettings,
+  settingsOpen,
+} from '@/lib/appView'
 import { collectChangelog, countChangelogEntries } from '@/lib/changelog'
+import { auditDocumentClient } from '@/lib/clientAudit'
+import { operationDiffSeverity } from '@/lib/diff'
 import { t } from '@/lib/i18n'
 import { groupOperations, groupOperationsByCategory } from '@/lib/operations'
+import type { DiffSeverity, SpecDiffResult } from '@/types/diff'
 import type { OpenApiDocument, OperationEntry } from '@/types/openapi'
 
 const props = defineProps<{
   document: OpenApiDocument
   selectedKey?: string
+  liveDiff?: SpecDiffResult
+  apis?: Record<string, string>
+  activeApi?: string
 }>()
 
 const emit = defineEmits<{
   select: [operation: OperationEntry]
+  switchApi: [api: string]
+  openPalette: []
 }>()
 
+const apiEntries = computed(() => Object.entries(props.apis ?? {}))
+
 const query = ref('')
+const methodFilter = ref<'all' | 'get' | 'post' | 'put' | 'delete'>('all')
+const METHOD_FILTERS = [
+  { id: 'all', labelKey: 'sidebar.filterAll' },
+  { id: 'get', label: 'GET' },
+  { id: 'post', label: 'POST' },
+  { id: 'put', label: 'PUT' },
+  { id: 'delete', label: 'DEL' },
+] as const
 const searchInput = ref<HTMLInputElement>()
 // Groups start closed. A spec with a dozen tags otherwise opens as a wall of
 // endpoints the reader has to scroll past to reach the tag they came for.
@@ -24,7 +53,22 @@ const expandedTags = ref(new Set<string>())
 // The changelog page is only offered when the spec actually carries history: an
 // empty page is a dead link, not a feature.
 const changelogCount = computed(() => countChangelogEntries(collectChangelog(props.document)))
-const categories = computed(() => groupOperationsByCategory(props.document, query.value))
+const modelsCount = computed(() => Object.keys(props.document.components?.schemas ?? {}).length)
+const auditSummary = computed(() => {
+  const report = auditDocumentClient(props.document)
+  if (report.totalOperations === 0) {
+    return '0%'
+  }
+
+  return `${Math.round((report.withResponseSchemaCount / report.totalOperations) * 100)}%`
+})
+const auditHasErrors = computed(() => auditDocumentClient(props.document).errorCount > 0)
+const diffCount = computed(() =>
+  props.liveDiff?.has_snapshot ? props.liveDiff.changes.length : 0,
+)
+const categories = computed(() =>
+  groupOperationsByCategory(props.document, query.value, methodFilter.value),
+)
 const hasMatches = computed(() => categories.value.some((category) => category.groups.length > 0))
 
 onMounted(() => window.addEventListener('keydown', focusSearch))
@@ -70,9 +114,8 @@ function focusSearch(event: KeyboardEvent): void {
 }
 
 function isGroupOpen(tag: string): boolean {
-  // A search still forces every matching group open: the reader is looking at results,
-  // not at the collapsed state they left behind.
-  return query.value.trim() !== '' || expandedTags.value.has(tag)
+  // A search or active method filter forces every matching group open.
+  return query.value.trim() !== '' || methodFilter.value !== 'all' || expandedTags.value.has(tag)
 }
 
 function toggleGroup(tag: string): void {
@@ -91,6 +134,10 @@ function groupLabel(tag: string): string {
 function categoryLabel(name: string): string {
   return name === '' ? t('sidebar.otherGroup') : name
 }
+
+function entryDiffSeverity(entry: OperationEntry): DiffSeverity | undefined {
+  return props.liveDiff?.has_snapshot ? operationDiffSeverity(props.liveDiff, entry) : undefined
+}
 </script>
 
 <template>
@@ -104,6 +151,21 @@ function categoryLabel(name: string): string {
         </span>
       </a>
 
+      <label v-if="apiEntries.length > 1" class="sidebar-api-switcher">
+        <span class="sr-only">{{ t('sidebar.apiSwitcherLabel') }}</span>
+        <i class="pi pi-sitemap" aria-hidden="true" />
+        <select
+          data-testid="api-switcher"
+          :value="activeApi"
+          :aria-label="t('sidebar.apiSwitcherLabel')"
+          @change="emit('switchApi', ($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="[apiKey, apiLabel] in apiEntries" :key="apiKey" :value="apiKey">
+            {{ apiLabel }}
+          </option>
+        </select>
+      </label>
+
       <button
         type="button"
         class="sidebar-pinned"
@@ -114,6 +176,36 @@ function categoryLabel(name: string): string {
       >
         <i class="pi pi-cog" aria-hidden="true" />
         <span>{{ t('settings.title') }}</span>
+      </button>
+
+      <button
+        v-if="modelsCount > 0"
+        type="button"
+        class="sidebar-pinned"
+        data-testid="open-models"
+        :class="{ 'sidebar-pinned--active': modelsOpen }"
+        :aria-current="modelsOpen ? 'page' : undefined"
+        @click="openModels()"
+      >
+        <i class="pi pi-database" aria-hidden="true" />
+        <span>{{ t('models.title') }}</span>
+        <small>{{ modelsCount }}</small>
+      </button>
+
+      <button
+        type="button"
+        class="sidebar-pinned"
+        data-testid="open-audit"
+        :class="{
+          'sidebar-pinned--active': auditOpen,
+          'sidebar-pinned--breaking': auditHasErrors,
+        }"
+        :aria-current="auditOpen ? 'page' : undefined"
+        @click="openAudit"
+      >
+        <i class="pi pi-shield" aria-hidden="true" />
+        <span>{{ t('audit.sidebarTitle') }}</span>
+        <small>{{ auditSummary }}</small>
       </button>
 
       <button
@@ -130,17 +222,61 @@ function categoryLabel(name: string): string {
         <small>{{ changelogCount }}</small>
       </button>
 
-      <label class="search-field">
-        <span class="sr-only">{{ t('sidebar.searchLabel') }}</span>
-        <i class="pi pi-search" aria-hidden="true" />
-        <input
-          ref="searchInput"
-          v-model="query"
-          type="search"
-          :placeholder="t('sidebar.searchPlaceholder')"
-        />
-        <kbd>/</kbd>
-      </label>
+      <button
+        v-if="diffCount > 0"
+        type="button"
+        class="sidebar-pinned"
+        data-testid="open-diff"
+        :class="{
+          'sidebar-pinned--active': diffOpen,
+          'sidebar-pinned--breaking': liveDiff?.has_breaking,
+        }"
+        :aria-current="diffOpen ? 'page' : undefined"
+        @click="openDiff"
+      >
+        <i class="pi pi-code" aria-hidden="true" />
+        <span>{{ t('diff.title') }}</span>
+        <small>{{ diffCount }}</small>
+      </button>
+
+      <div class="search-field-row">
+        <label class="search-field">
+          <span class="sr-only">{{ t('sidebar.searchLabel') }}</span>
+          <i class="pi pi-search" aria-hidden="true" />
+          <input
+            ref="searchInput"
+            v-model="query"
+            type="search"
+            :placeholder="t('sidebar.searchPlaceholder')"
+          />
+          <kbd>/</kbd>
+        </label>
+        <button
+          type="button"
+          class="sidebar-palette-button"
+          data-testid="sidebar-open-palette"
+          :title="t('sidebar.commandPaletteHint')"
+          :aria-label="t('sidebar.commandPaletteHint')"
+          @click="emit('openPalette')"
+        >
+          <kbd>⌘K</kbd>
+        </button>
+      </div>
+
+      <div class="sidebar-method-filters" role="group" :aria-label="t('sidebar.methodFilterLabel')">
+        <button
+          v-for="item in METHOD_FILTERS"
+          :key="item.id"
+          type="button"
+          class="sidebar-method-chip"
+          :class="{ 'sidebar-method-chip--active': methodFilter === item.id }"
+          :data-method="item.id"
+          :aria-pressed="methodFilter === item.id"
+          @click="methodFilter = item.id"
+        >
+          {{ 'labelKey' in item ? t(item.labelKey) : item.label }}
+        </button>
+      </div>
     </div>
 
     <nav class="endpoint-sidebar__nav">
@@ -183,6 +319,12 @@ function categoryLabel(name: string): string {
               <span class="operation-link__primary">
                 <span class="method-chip" :data-method="entry.method">{{ entry.method }}</span>
                 <strong>{{ entry.operation.summary || entry.path }}</strong>
+                <span
+                  v-if="entryDiffSeverity(entry)"
+                  class="operation-diff-dot"
+                  :data-severity="entryDiffSeverity(entry)"
+                  :title="t(`diff.${entryDiffSeverity(entry)!}`)"
+                />
               </span>
               <small>{{ entry.path }}</small>
             </button>

@@ -149,6 +149,51 @@ describe('AiPanel MCP tool', () => {
     expect(definition.inputSchema.properties.body).toEqual({ type: 'array', items: { type: 'string' } })
     expect(definition.inputSchema.required).toEqual(['body'])
   })
+
+  describe('optional and required bodies with inner required fields', () => {
+    type BodyTool = {
+      inputSchema: { properties: Record<string, Record<string, unknown>>; required: string[] }
+    }
+    const bodySchema = {
+      type: 'object' as const,
+      properties: { reason: { type: 'string' as const }, note: { type: 'string' as const } },
+      required: ['reason'],
+    }
+    const pathId = [{ name: 'id', in: 'path' as const, required: true, schema: { type: 'string' as const } }]
+
+    async function tool(required: boolean, schema: Record<string, unknown>, parameters = pathId): Promise<BodyTool> {
+      return JSON.parse(await copiedText(
+        {
+          operationId: 'cancelOrder',
+          requestBody: { required, content: { 'application/json': { schema } } },
+        } as OperationEntry['operation'],
+        '.artifact-actions button:first-child',
+        parameters,
+      )) as BodyTool
+    }
+
+    it('sends an optional body whole under one optional body argument', async () => {
+      const definition = await tool(false, bodySchema)
+
+      expect(Object.keys(definition.inputSchema.properties)).toEqual(['id', 'body'])
+      expect(definition.inputSchema.properties.body).toEqual(bodySchema)
+      expect(definition.inputSchema.required).toEqual(['id'])
+    })
+
+    it('keeps spreading a required body', async () => {
+      const definition = await tool(true, bodySchema, [])
+
+      expect(Object.keys(definition.inputSchema.properties)).toEqual(['reason', 'note'])
+      expect(definition.inputSchema.required).toEqual(['reason'])
+    })
+
+    it('keeps spreading an optional body without inner required fields', async () => {
+      const definition = await tool(false, { ...bodySchema, required: undefined }, [])
+
+      expect(Object.keys(definition.inputSchema.properties)).toEqual(['reason', 'note'])
+      expect(definition.inputSchema.required).toEqual([])
+    })
+  })
 })
 
 describe('AiPanel MCP tool reference resolution and naming', () => {
@@ -254,6 +299,43 @@ describe('AiPanel MCP tool reference resolution and naming', () => {
       type: 'boolean',
       description: '(query parameter "id")',
     })
+  })
+
+  it('sanitises non-conforming MCP tool names, folds allOf request bodies and prints the auth guard in llms.txt', async () => {
+    const tool = JSON.parse(await copiedText(
+      {
+        operationId: 'api.v1.users.store',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                allOf: [
+                  { $ref: '#/components/schemas/UserPayload' },
+                  { type: 'object', required: ['role'], properties: { role: { type: 'string' } } },
+                ],
+              },
+            },
+          },
+        },
+      },
+      '.artifact-actions button:first-child',
+    )) as { name: string; inputSchema: { properties: Record<string, unknown>; required: string[] } }
+
+    expect(tool.name).toBe('api_v1_users_store')
+    expect(Object.keys(tool.inputSchema.properties)).toEqual(['email', 'id', 'role'])
+    expect(tool.inputSchema.required).toEqual(['email', 'role'])
+
+    const llms = await copiedText(
+      {
+        summary: 'Store user',
+        'x-api-dock-features': { auth: 'sanctum', scopes: ['users:write'] },
+        responses: { '201': { description: 'Created' } },
+      },
+      '.artifact-actions button:last-child',
+    )
+
+    expect(llms).toContain('(sanctum)')
   })
 })
 

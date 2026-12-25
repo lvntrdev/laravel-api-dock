@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import JsonTree from '@/components/JsonTree.vue'
 import { t } from '@/lib/i18n'
+import { LosslessNumber, parseFormJson, stringifyFormJson } from '@/lib/losslessJson'
 
 describe('JsonTree', () => {
   it('flattens nested objects in order with 16px depth indentation', () => {
@@ -99,5 +100,17 @@ describe('JsonTree', () => {
 
     expect(rows).toHaveLength(2000)
     expect(rows.at(-1)?.text()).toContain(t('common.showingFirst', { limit: 2000 }))
+  })
+
+  it('round-trips strings and keys that look like the lossless-number internals next to a big integer', () => {
+    const text = '{"id":9007199254740993,"label":"__APIDOCK_LOSSLESS_INT__:5","escaped":"\\u005f_APIDOCK_LOSSLESS_INT__:7",'
+      + '"slot":"__APIDOCK_LOSSLESS_SLOT_0__","__APIDOCK_LOSSLESS_SLOT_0__":"key","list":[1,-9007199254740995],"digits":"9007199254740993"}'
+    const parsed = parseFormJson(text) as Record<string, unknown>
+
+    expect(parsed.id).toEqual(new LosslessNumber('9007199254740993'))
+    expect(parsed.label).toBe('__APIDOCK_LOSSLESS_INT__:5')
+    expect(parsed.escaped).toBe('__APIDOCK_LOSSLESS_INT__:7')
+    expect(stringifyFormJson(parsed, null)).toBe(text.replace('\\u005f', '_'))
+    expect(stringifyFormJson(parseFormJson('9007199254740993'))).toBe('9007199254740993')
   })
 })

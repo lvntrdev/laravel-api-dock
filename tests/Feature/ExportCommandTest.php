@@ -75,6 +75,7 @@ it('merges MCP parameters and request properties without overwriting collisions'
                     ['name' => 'filter', 'in' => 'query', 'schema' => ['type' => 'string']],
                 ],
                 'requestBody' => [
+                    'required' => true,
                     'content' => [
                         'application/json' => [
                             'schema' => [

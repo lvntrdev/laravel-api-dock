@@ -213,9 +213,13 @@ final class FeatureOperationExtension extends OperationExtension
      */
     private function middlewareParts(string $middleware): array
     {
-        [$name, $parameters] = array_pad(explode(':', $middleware, 2), 2, null);
+        // explode() always yields at least one element, so the name is always a
+        // string (possibly empty, which no middleware matcher recognises).
+        $parts = explode(':', $middleware, 2);
+        $name = $parts[0];
+        $parameters = $parts[1] ?? '';
 
-        if ($parameters === null || $parameters === '') {
+        if ($parameters === '') {
             return [$name, []];
         }
 
@@ -287,7 +291,7 @@ final class FeatureOperationExtension extends OperationExtension
     private function newFeatureInstances(ReflectionClass|ReflectionMethod $reflector): array
     {
         try {
-            return array_values(array_map(
+            return array_map(
                 static function (ReflectionAttribute $attribute): ApiFeature {
                     /** @var ApiFeature $feature */
                     $feature = $attribute->newInstance();
@@ -295,7 +299,7 @@ final class FeatureOperationExtension extends OperationExtension
                     return $feature;
                 },
                 $reflector->getAttributes(ApiFeature::class, ReflectionAttribute::IS_INSTANCEOF),
-            ));
+            );
         } catch (Throwable) {
             return [];
         }
@@ -314,10 +318,7 @@ final class FeatureOperationExtension extends OperationExtension
         }
 
         if ($attribute->scopes !== null) {
-            $features['scopes'] = array_values(array_filter(
-                $attribute->scopes,
-                static fn (mixed $scope): bool => is_string($scope),
-            ));
+            $features['scopes'] = $attribute->scopes;
             $found = true;
         }
 
@@ -358,7 +359,7 @@ final class FeatureOperationExtension extends OperationExtension
 
             $router = app(Router::class);
 
-            foreach ($router->getRoutes() as $route) {
+            foreach ($router->getRoutes()->getRoutes() as $route) {
                 if ($this->matchesController($route, $routeInfo)
                     || $this->matchesOperation($route, $operation)) {
                     return $route;

@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 
 import { t } from '@/lib/i18n'
+import { LosslessNumber, parseFormJson } from '@/lib/losslessJson'
 
 const MAX_DEPTH = 20
 const MAX_ROWS = 2000
@@ -36,7 +37,7 @@ const parsedInput = computed<ParsedInput>(() => {
   }
 
   try {
-    return { valid: true, value: JSON.parse(props.source) as unknown }
+    return { valid: true, value: parseFormJson(props.source) }
   } catch {
     return { source: props.source, valid: false }
   }
@@ -45,6 +46,10 @@ const parsedInput = computed<ParsedInput>(() => {
 function leafTone(value: unknown): JsonTone {
   if (value === null) {
     return 'null'
+  }
+
+  if (value instanceof LosslessNumber) {
+    return 'number'
   }
 
   switch (typeof value) {
@@ -60,6 +65,10 @@ function leafTone(value: unknown): JsonTone {
 }
 
 function serializedLeaf(value: unknown): string {
+  if (value instanceof LosslessNumber) {
+    return value.raw
+  }
+
   const serialized = JSON.stringify(value)
 
   return serialized === undefined ? String(value) : serialized
@@ -92,7 +101,7 @@ function flattenJson(value: unknown): JsonRow[] {
       return
     }
 
-    const isContainer = node !== null && typeof node === 'object'
+    const isContainer = node !== null && typeof node === 'object' && !(node instanceof LosslessNumber)
 
     if (!isContainer) {
       pushRow({

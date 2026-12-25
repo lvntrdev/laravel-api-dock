@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Lvntr\ApiDock\Support;
 
+use stdClass;
+
 /**
  * Stable change type slugs:
  * operation_removed, operation_added, response_code_removed, response_code_added,
@@ -22,7 +24,9 @@ namespace Lvntr\ApiDock\Support;
  * Severity is direction-bound (see constraintSeverity): a tighter contract
  * breaks whoever sends the request, a looser one breaks whoever reads the
  * response, and a `shared` component is read in both directions so either way
- * counts as breaking.
+ * counts as breaking. A schema keyword whose compatibility cannot be read in
+ * either direction fails closed as a breaking `schema_constraint_narrowed`
+ * (see STRUCTURAL_SCHEMA_KEYS for the full keyword partition).
  */
 final class SpecDiffer
 {
@@ -36,9 +40,20 @@ final class SpecDiffer
     private const VARIANT_KEYWORDS = ['allOf', 'anyOf', 'oneOf'];
 
     /**
-     * Schema keywords compared structurally; only what is left over reaches
-     * compareCosmeticFields. A keyword may only sit here once both of its
-     * sides — including an absent one — are actually classified above.
+     * Every schema keyword falls into exactly one of four partitions:
+     *
+     * - structural: walked recursively or matched as a set/tuple (`$ref`,
+     *   `type`, `enum`, `required`, `properties`, subschemas, variants);
+     * - directional: read as a narrowing or a widening and severed through
+     *   constraintSeverity (numeric bounds, `pattern`, `uniqueItems`,
+     *   `nullable`, `const`, `format`, `multipleOf`);
+     * - annotation (ANNOTATION_SCHEMA_KEYS, plus `x-*`): never validates, so
+     *   a change there is `cosmetic`;
+     * - fail-closed: anything else, known or unknown, is `breaking`, because
+     *   no compatibility direction can be established for it safely.
+     *
+     * This list holds the first two. A keyword may only sit here once both of
+     * its sides — including an absent one — are actually classified above.
      *
      * @var list<string>
      */
@@ -48,6 +63,19 @@ final class SpecDiffer
         'allOf', 'anyOf', 'oneOf', 'prefixItems',
         'minimum', 'exclusiveMinimum', 'maximum', 'exclusiveMaximum',
         'minLength', 'maxLength', 'minItems', 'maxItems', 'pattern',
+        'minProperties', 'maxProperties', 'minContains', 'maxContains',
+        'uniqueItems', 'nullable', 'const', 'format', 'multipleOf',
+    ];
+
+    /**
+     * Schema keywords that describe a value without constraining it; the only
+     * non-`x-*` keys whose change may be reported as `cosmetic_change`.
+     *
+     * @var list<string>
+     */
+    private const ANNOTATION_SCHEMA_KEYS = [
+        'title', 'description', 'default', 'deprecated', 'readOnly', 'writeOnly',
+        'examples', 'example', 'externalDocs', 'xml', '$comment',
     ];
 
     /** @var list<string> */
@@ -91,14 +119,61 @@ final class SpecDiffer
     private mixed $afterDocumentServers = null;
 
     /**
+     * Normalises both sides into key-sorted PHP arrays (converting `stdClass`
+     * empty objects `{}` to `[]` and exact whole-number floats `1.0` to `1`) so
+     * live in-memory documents and JSON-decoded snapshots compare identically.
+     *
      * @param  array<string, mixed>  $document
      * @return array<string, mixed>
      */
     private static function normalisedDocument(array $document): array
     {
-        $normalised = OpenApiSnapshot::normalise($document);
+        $normalised = self::normaliseForDiff(OpenApiSnapshot::normalise($document));
 
         return is_array($normalised) ? $normalised : [];
+    }
+
+    /** @var list<string> */
+    private const LITERAL_VALUE_KEYS = ['const', 'enum', 'default', 'example', 'examples'];
+
+    private static function normaliseForDiff(mixed $value, bool $preserveEmptyObject = false): mixed
+    {
+        if ($value instanceof stdClass) {
+            $vars = get_object_vars($value);
+
+            if ($vars === []) {
+                return $preserveEmptyObject ? new stdClass : [];
+            }
+
+            ksort($vars, SORT_STRING);
+
+            foreach ($vars as $key => $item) {
+                $childPreserve = $preserveEmptyObject || in_array((string) $key, self::LITERAL_VALUE_KEYS, true);
+                $vars[$key] = self::normaliseForDiff($item, $childPreserve);
+            }
+
+            return $vars;
+        }
+
+        if (! is_array($value)) {
+            return $value;
+        }
+
+        if (array_is_list($value)) {
+            return array_map(
+                static fn (mixed $item): mixed => self::normaliseForDiff($item, $preserveEmptyObject),
+                $value,
+            );
+        }
+
+        ksort($value, SORT_STRING);
+
+        foreach ($value as $key => $item) {
+            $childPreserve = $preserveEmptyObject || in_array((string) $key, self::LITERAL_VALUE_KEYS, true);
+            $value[$key] = self::normaliseForDiff($item, $childPreserve);
+        }
+
+        return $value;
     }
 
     /**
@@ -239,6 +314,18 @@ final class SpecDiffer
                         null,
                         $section === 'schemas' ? 'component_schema_removed' : 'component_removed',
                         sprintf('Component %s %s was removed.', $label, $name),
+                    );
+
+                    continue;
+                }
+
+                if ($section === 'schemas' && (is_bool($beforeEntry) || is_bool($afterEntries[$name]))) {
+                    $this->compareSchemaNode(
+                        $beforeEntry,
+                        $afterEntries[$name],
+                        $pointer,
+                        null,
+                        'shared',
                     );
 
                     continue;
@@ -810,7 +897,7 @@ final class SpecDiffer
                 // Example payloads are not the contract, and descending into
                 // one makes example data read as a schema: {"type": "premium"}
                 // would otherwise be classified as a type declaration.
-                if ($beforeValue !== $afterValue) {
+                if (! $this->valuesEqual($beforeValue, $afterValue)) {
                     $this->addChange(
                         'cosmetic',
                         $childPointer,
@@ -823,7 +910,34 @@ final class SpecDiffer
                 continue;
             }
 
+            if (
+                $key === 'schema'
+                && ! $alternatives
+                && array_key_exists('schema', $before)
+                && array_key_exists('schema', $after)
+                && (is_bool($beforeValue) || is_bool($afterValue))
+            ) {
+                $this->compareSchemaNode($beforeValue, $afterValue, $childPointer, $operation, $context);
+
+                continue;
+            }
+
             if (is_array($beforeValue) && is_array($afterValue)) {
+                // In Parameter, Header and Media Type objects, `schema` is a Schema
+                // Object by the OpenAPI grammar even when it omits `type`/`$ref`
+                // (for example `{"const": "v1"}`, `{"not": ...}` or `{}`).
+                if ($key === 'schema' && ! $alternatives) {
+                    $this->compareSchema(
+                        $this->associativeArray($beforeValue),
+                        $this->associativeArray($afterValue),
+                        $childPointer,
+                        $operation,
+                        $context,
+                    );
+
+                    continue;
+                }
+
                 $this->compareEmbeddedSchemas(
                     $this->associativeArray($beforeValue),
                     $this->associativeArray($afterValue),
@@ -843,14 +957,16 @@ final class SpecDiffer
             // Every other block here is a named, independent field: gaining one
             // adds a fresh constraint (breaking for a request, additive for a
             // response), same as any other narrowing. `content`'s own children on
-            // the REQUEST side are different — they are media-type ALTERNATIVES a
+            // the REQUEST side — and the `content` map itself when a request body
+            // is added or dropped as a whole — are media-type ALTERNATIVES a
             // client may choose from, not an independent field, so accepting one
-            // more format takes nothing away from an existing caller and dropping
-            // one does. The response side already gets this right under the plain
-            // rule: the server offering an extra representation is additive, and
-            // taking one away is breaking, exactly like any other response block.
+            // more format (or an optional body) takes nothing away from an
+            // existing caller and dropping one (or all of them) does. The response
+            // side already gets this right under the plain rule: the server
+            // offering an extra representation is additive, and taking one away is
+            // breaking, exactly like any other response block.
             $removed = is_array($beforeValue);
-            $requestAlternative = $alternatives && $context === 'request';
+            $requestAlternative = ($alternatives || $key === 'content') && $context === 'request';
             $this->addChange(
                 $this->constraintSeverity($requestAlternative ? $removed : ! $removed, $context),
                 $childPointer,
@@ -859,6 +975,51 @@ final class SpecDiffer
                 sprintf('%s block %s was %s.', ucfirst($context), $key, $removed ? 'removed' : 'added'),
             );
         }
+    }
+
+    /**
+     * Compares two JSON Schema nodes where either side may be a boolean schema
+     * (`true`, semantically identical to `{}`, or `false`, which rejects every
+     * value) or a Schema Object map.
+     */
+    private function compareSchemaNode(
+        mixed $before,
+        mixed $after,
+        string $pointer,
+        ?string $operation,
+        string $context,
+    ): void {
+        $beforeIsFalse = $before === false;
+        $afterIsFalse = $after === false;
+
+        if ($beforeIsFalse && $afterIsFalse) {
+            return;
+        }
+
+        if ($beforeIsFalse !== $afterIsFalse) {
+            $narrowed = $afterIsFalse;
+            $this->addChange(
+                $this->constraintSeverity($narrowed, $context),
+                $pointer,
+                $operation,
+                $narrowed ? 'schema_constraint_narrowed' : 'schema_constraint_widened',
+                sprintf(
+                    'Schema changed from %s to %s.',
+                    $beforeIsFalse ? 'false' : 'a schema',
+                    $afterIsFalse ? 'false' : 'a schema',
+                ),
+            );
+
+            return;
+        }
+
+        $this->compareSchema(
+            $this->associativeArray($before),
+            $this->associativeArray($after),
+            $pointer,
+            $operation,
+            $context,
+        );
     }
 
     /**
@@ -872,10 +1033,48 @@ final class SpecDiffer
         ?string $operation,
         string $context,
     ): void {
+        // Scramble represents a nullable `$ref` in OpenAPI 3.1 as
+        // `anyOf: [{"$ref": "..."}, {"type": "null"}]`. Comparing that wrapper
+        // raw against a bare `$ref` misreads an ordinary nullability flip as
+        // dropping the `$ref` and introducing a union constraint.
+        $beforeNullableRef = $this->nullableRefWrapper($before);
+        $afterNullableRef = $this->nullableRefWrapper($after);
+
+        if ($beforeNullableRef === null && $afterNullableRef !== null && is_string($before['$ref'] ?? null)) {
+            $this->addChange(
+                $this->constraintSeverity(false, $context),
+                $pointer.'.'.$afterNullableRef['keyword'],
+                $operation,
+                'type_widened',
+                'Allowed schema types widened to include null.',
+            );
+            $this->compareSchema($before, $afterNullableRef['unwrapped'], $pointer, $operation, $context);
+
+            return;
+        }
+
+        if ($beforeNullableRef !== null && $afterNullableRef === null && is_string($after['$ref'] ?? null)) {
+            $this->addChange(
+                $this->constraintSeverity(true, $context),
+                $pointer.'.'.$beforeNullableRef['keyword'],
+                $operation,
+                'type_narrowed',
+                'Allowed schema types narrowed to exclude null.',
+            );
+            $this->compareSchema($beforeNullableRef['unwrapped'], $after, $pointer, $operation, $context);
+
+            return;
+        }
+
+        [$effectiveBeforeType, $effectiveAfterType, $nullableFoldedIntoType] = $this->reconcileNullableWithTypes(
+            $before,
+            $after,
+        );
+
         $this->compareSchemaReference($before, $after, $pointer, $operation);
-        $this->compareTypes($before['type'] ?? null, $after['type'] ?? null, $pointer.'.type', $operation, $context);
+        $this->compareTypes($effectiveBeforeType, $effectiveAfterType, $pointer.'.type', $operation, $context);
         $this->compareEnums($before, $after, $pointer, $operation, $context);
-        $this->compareConstraints($before, $after, $pointer, $operation, $context);
+        $this->compareConstraints($before, $after, $pointer, $operation, $context, $nullableFoldedIntoType);
         $this->compareVendorExtensions($before, $after, $pointer, $operation, false);
 
         $beforeProperties = $this->associativeArray($before['properties'] ?? []);
@@ -883,33 +1082,42 @@ final class SpecDiffer
         $beforeRequired = $this->stringList($before['required'] ?? []);
         $afterRequired = $this->stringList($after['required'] ?? []);
 
-        foreach ($beforeProperties as $name => $beforeProperty) {
+        foreach ($beforeProperties as $rawName => $beforeProperty) {
+            $name = (string) $rawName;
             $propertyPointer = $pointer.'.properties.'.$this->pointerSegment($name);
 
-            if (! array_key_exists($name, $afterProperties)) {
-                $isBreaking = in_array($context, ['response', 'shared'], true);
+            if (! array_key_exists($rawName, $afterProperties) && ! array_key_exists($name, $afterProperties)) {
+                $isResponseOrShared = in_array($context, ['response', 'shared'], true);
+                $closedRequestObject = $context === 'request' && ($after['additionalProperties'] ?? null) === false;
+                $isBreaking = $isResponseOrShared || $closedRequestObject;
                 $this->addChange(
                     $isBreaking ? 'breaking' : 'additive',
                     $propertyPointer,
                     $operation,
-                    $isBreaking ? 'response_property_removed' : 'request_property_removed',
+                    $isResponseOrShared ? 'response_property_removed' : 'request_property_removed',
                     sprintf('%s property %s was removed.', ucfirst($context), $name),
                 );
 
                 continue;
             }
 
-            $this->compareSchema(
-                $this->associativeArray($beforeProperty),
-                $this->associativeArray($afterProperties[$name]),
+            $afterProperty = array_key_exists($rawName, $afterProperties)
+                ? $afterProperties[$rawName]
+                : $afterProperties[$name];
+
+            $this->compareSchemaNode(
+                $beforeProperty,
+                $afterProperty,
                 $propertyPointer,
                 $operation,
                 $context,
             );
         }
 
-        foreach ($afterProperties as $name => $_afterProperty) {
-            if (array_key_exists($name, $beforeProperties)) {
+        foreach ($afterProperties as $rawName => $_afterProperty) {
+            $name = (string) $rawName;
+
+            if (array_key_exists($rawName, $beforeProperties) || array_key_exists($name, $beforeProperties)) {
                 continue;
             }
 
@@ -925,10 +1133,10 @@ final class SpecDiffer
         }
 
         foreach (array_diff($afterRequired, $beforeRequired) as $name) {
-            if (
-                ! array_key_exists($name, $beforeProperties)
-                || ! in_array($context, ['request', 'shared'], true)
-            ) {
+            $reportedAsNewProperty = $this->hasPropertyKey($afterProperties, $name)
+                && ! $this->hasPropertyKey($beforeProperties, $name);
+
+            if ($reportedAsNewProperty || ! in_array($context, ['request', 'shared'], true)) {
                 continue;
             }
 
@@ -973,17 +1181,71 @@ final class SpecDiffer
         $this->comparePositionalSchemas(
             $this->arrayList($before['prefixItems'] ?? []),
             $this->arrayList($after['prefixItems'] ?? []),
+            array_key_exists('items', $before) ? $before['items'] : true,
+            array_key_exists('items', $after) ? $after['items'] : true,
             $pointer.'.prefixItems',
             $operation,
             $context,
         );
 
-        $this->compareCosmeticFields(
-            $before,
-            $after,
-            self::STRUCTURAL_SCHEMA_KEYS,
-            $pointer,
+        $this->compareRemainingSchemaKeywords($before, $after, $pointer, $operation);
+    }
+
+    /**
+     * The leftover pass over one schema: annotations stay `cosmetic`, every
+     * other keyword not classified above fails closed as `breaking`. Treating
+     * the leftovers as cosmetic let a `const`, `not` or `dependentRequired`
+     * change slip through `sync --check`.
+     *
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
+     */
+    private function compareRemainingSchemaKeywords(
+        array $before,
+        array $after,
+        string $pointer,
+        ?string $operation,
+    ): void {
+        $keys = array_unique(array_merge(array_keys($before), array_keys($after)));
+
+        foreach ($keys as $key) {
+            $key = (string) $key;
+
+            if (in_array($key, self::STRUCTURAL_SCHEMA_KEYS, true) || str_starts_with($key, 'x-')) {
+                continue;
+            }
+
+            if (
+                array_key_exists($key, $before) === array_key_exists($key, $after)
+                && $this->valuesEqual($before[$key] ?? null, $after[$key] ?? null)
+            ) {
+                continue;
+            }
+
+            if (in_array($key, self::ANNOTATION_SCHEMA_KEYS, true)) {
+                $this->addChange(
+                    'cosmetic',
+                    $this->joinPointer($pointer, $key),
+                    $operation,
+                    'cosmetic_change',
+                    sprintf('OpenAPI field %s changed.', $key),
+                );
+
+                continue;
+            }
+
+            $this->addUnsafeSchemaKeywordChange($this->joinPointer($pointer, $key), $operation, $key);
+        }
+    }
+
+    private function addUnsafeSchemaKeywordChange(string $path, ?string $operation, string $keyword): void
+    {
+        $this->addChange(
+            'breaking',
+            $path,
             $operation,
+            'schema_constraint_narrowed',
+            sprintf('Schema keyword %s changed; compatibility cannot be established safely.', $keyword),
         );
     }
 
@@ -1281,6 +1543,46 @@ final class SpecDiffer
     }
 
     /**
+     * Reconciles OpenAPI 3.0 `nullable: true` with OpenAPI 3.1 `type: [..., 'null']`
+     * when either side includes `'null'` in its `type` declaration so respelling
+     * `{type: 'string', nullable: true}` as `{type: ['string', 'null']}` produces
+     * zero false breaking changes.
+     *
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
+     * @return array{0: mixed, 1: mixed, 2: bool}
+     */
+    private function reconcileNullableWithTypes(array $before, array $after): array
+    {
+        $beforeTypes = $this->typeList($before['type'] ?? null);
+        $afterTypes = $this->typeList($after['type'] ?? null);
+        $beforeHasNullType = in_array('null', $beforeTypes, true);
+        $afterHasNullType = in_array('null', $afterTypes, true);
+        $beforeNullableBool = is_bool($before['nullable'] ?? null) || ! array_key_exists('nullable', $before);
+        $afterNullableBool = is_bool($after['nullable'] ?? null) || ! array_key_exists('nullable', $after);
+
+        if (! ($beforeNullableBool && $afterNullableBool) || (! $beforeHasNullType && ! $afterHasNullType)) {
+            return [$before['type'] ?? null, $after['type'] ?? null, false];
+        }
+
+        if (($before['nullable'] ?? false) === true && $beforeTypes !== [] && ! $beforeHasNullType) {
+            $beforeTypes[] = 'null';
+            sort($beforeTypes, SORT_STRING);
+        }
+
+        if (($after['nullable'] ?? false) === true && $afterTypes !== [] && ! $afterHasNullType) {
+            $afterTypes[] = 'null';
+            sort($afterTypes, SORT_STRING);
+        }
+
+        return [
+            $beforeTypes === [] ? ($before['type'] ?? null) : $beforeTypes,
+            $afterTypes === [] ? ($after['type'] ?? null) : $afterTypes,
+            true,
+        ];
+    }
+
+    /**
      * @param  array<string, mixed>  $before
      * @param  array<string, mixed>  $after
      */
@@ -1290,16 +1592,26 @@ final class SpecDiffer
         string $pointer,
         ?string $operation,
         string $context,
+        bool $skipNullable = false,
     ): void {
+        // An absent bound is no bound, except `minContains`: absent means 1
+        // (JSON Schema 2020-12), so `minContains: 0` appearing widens the schema.
+        $before += ['minContains' => 1];
+        $after += ['minContains' => 1];
+
         $directions = [
             'minimum' => 1,
             'exclusiveMinimum' => 1,
             'minLength' => 1,
             'minItems' => 1,
+            'minProperties' => 1,
+            'minContains' => 1,
             'maximum' => -1,
             'exclusiveMaximum' => -1,
             'maxLength' => -1,
             'maxItems' => -1,
+            'maxProperties' => -1,
+            'maxContains' => -1,
         ];
 
         foreach ($directions as $key => $narrowingDirection) {
@@ -1317,19 +1629,63 @@ final class SpecDiffer
                 continue;
             }
 
-            $narrowed = match (true) {
-                // A bound that only exists on one side is the bound appearing
-                // or disappearing; both were silent before.
-                ! $hasBefore => true,
-                ! $hasAfter => false,
-                // OpenAPI 3.0 spells exclusiveMinimum/exclusiveMaximum as a
-                // boolean modifier on minimum/maximum, 3.1 as the bound itself.
-                // In the boolean form `true` is always the tighter side.
-                is_bool($old) || is_bool($new) => $new === true,
-                (is_int($old) || is_float($old)) && (is_int($new) || is_float($new)) => ($new <=> $old) === $narrowingDirection,
-                default => true,
-            };
+            $outcome = $this->evaluateBoundChange(
+                $key,
+                $hasBefore,
+                $old,
+                $hasAfter,
+                $new,
+                $before,
+                $after,
+                $narrowingDirection,
+            );
 
+            if ($outcome === 'same') {
+                continue;
+            }
+
+            $narrowed = $outcome !== 'widened';
+            $severity = $outcome === 'unsafe'
+                ? 'breaking'
+                : $this->constraintSeverity($narrowed, $context);
+
+            $this->addChange(
+                $severity,
+                $pointer.'.'.$key,
+                $operation,
+                $narrowed ? 'schema_constraint_narrowed' : 'schema_constraint_widened',
+                sprintf(
+                    'Schema constraint %s changed from %s to %s.',
+                    $key,
+                    $hasBefore ? $this->displayValue($old) : 'absent',
+                    $hasAfter ? $this->displayValue($new) : 'absent',
+                ),
+            );
+        }
+
+        // Boolean modifiers, absent meaning `false`; the value is the tighter
+        // side. `nullable` is the OpenAPI 3.0 spelling of a `null` type member.
+        $booleanModifiers = $skipNullable
+            ? ['uniqueItems' => true]
+            : ['uniqueItems' => true, 'nullable' => false];
+
+        foreach ($booleanModifiers as $key => $narrowValue) {
+            $hasBefore = array_key_exists($key, $before);
+            $hasAfter = array_key_exists($key, $after);
+            $old = $hasBefore ? $before[$key] : false;
+            $new = $hasAfter ? $after[$key] : false;
+
+            if ($old === $new) {
+                continue;
+            }
+
+            if (! is_bool($old) || ! is_bool($new)) {
+                $this->addUnsafeSchemaKeywordChange($pointer.'.'.$key, $operation, $key);
+
+                continue;
+            }
+
+            $narrowed = $new === $narrowValue;
             $this->addChange(
                 $this->constraintSeverity($narrowed, $context),
                 $pointer.'.'.$key,
@@ -1342,6 +1698,10 @@ final class SpecDiffer
                     $hasAfter ? $this->displayValue($new) : 'absent',
                 ),
             );
+        }
+
+        foreach (['const', 'format', 'multipleOf'] as $key) {
+            $this->comparePresenceConstraint($before, $after, $key, $pointer, $operation, $context);
         }
 
         $oldPattern = $before['pattern'] ?? null;
@@ -1373,6 +1733,153 @@ final class SpecDiffer
                 ? 'A schema pattern restriction was added.'
                 : 'The schema pattern restriction was removed.',
         );
+    }
+
+    /**
+     * A keyword whose mere presence restricts the value: gaining it narrows,
+     * losing it widens. A changed value has no safe direction and fails closed,
+     * except `multipleOf`, where exact divisibility proves one: 2 -> 4 only
+     * admits values 2 already did, 4 -> 2 admits more.
+     *
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
+     */
+    private function comparePresenceConstraint(
+        array $before,
+        array $after,
+        string $key,
+        string $pointer,
+        ?string $operation,
+        string $context,
+    ): void {
+        $hasBefore = array_key_exists($key, $before);
+        $hasAfter = array_key_exists($key, $after);
+
+        if (! $hasBefore && ! $hasAfter) {
+            return;
+        }
+
+        $old = $hasBefore ? $before[$key] : null;
+        $new = $hasAfter ? $after[$key] : null;
+        $keyPointer = $pointer.'.'.$key;
+
+        if ($hasBefore && $hasAfter) {
+            if ($this->valuesEqual($old, $new)) {
+                return;
+            }
+
+            $narrowed = null;
+
+            if ($key === 'multipleOf' && (is_int($old) || is_float($old)) && (is_int($new) || is_float($new))) {
+                $newIsMultiple = $this->isExactMultiple($new, $old);
+                $oldIsMultiple = $this->isExactMultiple($old, $new);
+
+                if ($newIsMultiple === true && $oldIsMultiple === true) {
+                    // Same divisor, different spelling (2 vs 2.0).
+                    return;
+                }
+
+                $narrowed = match (true) {
+                    $newIsMultiple === true => true,
+                    $oldIsMultiple === true => false,
+                    default => null,
+                };
+            }
+
+            if ($narrowed === null) {
+                $this->addUnsafeSchemaKeywordChange($keyPointer, $operation, $key);
+
+                return;
+            }
+        } else {
+            $narrowed = $hasAfter;
+        }
+
+        $this->addChange(
+            $this->constraintSeverity($narrowed, $context),
+            $keyPointer,
+            $operation,
+            $narrowed ? 'schema_constraint_narrowed' : 'schema_constraint_widened',
+            sprintf(
+                'Schema constraint %s changed from %s to %s.',
+                $key,
+                $hasBefore ? $this->displayValue($old) : 'absent',
+                $hasAfter ? $this->displayValue($new) : 'absent',
+            ),
+        );
+    }
+
+    /**
+     * Whether $value is an exact integer multiple of $divisor, decided on
+     * scaled integers rather than float division (0.3 / 0.1 is not 3.0 in
+     * binary floating point). Null when it cannot be decided exactly: a
+     * non-positive operand, exponent notation or an overflowing scale.
+     */
+    private function isExactMultiple(int|float $value, int|float $divisor): ?bool
+    {
+        $valueDecimal = $this->exactDecimal($value);
+        $divisorDecimal = $this->exactDecimal($divisor);
+
+        if ($valueDecimal === null || $divisorDecimal === null) {
+            return null;
+        }
+
+        [$valueDigits, $valueScale] = $valueDecimal;
+        [$divisorDigits, $divisorScale] = $divisorDecimal;
+        $scale = max($valueScale, $divisorScale);
+        $valueDigits = $this->scaleDigits($valueDigits, $scale - $valueScale);
+        $divisorDigits = $this->scaleDigits($divisorDigits, $scale - $divisorScale);
+
+        if ($valueDigits === null || $divisorDigits === null || $valueDigits <= 0 || $divisorDigits <= 0) {
+            return null;
+        }
+
+        return $valueDigits % $divisorDigits === 0;
+    }
+
+    /**
+     * A number as its decimal digits and scale (2.5 -> [25, 1]), from the
+     * shortest round-trip representation PHP prints.
+     *
+     * @return array{int, int}|null
+     */
+    private function exactDecimal(int|float $value): ?array
+    {
+        if (is_int($value)) {
+            return [$value, 0];
+        }
+
+        if (! is_finite($value)) {
+            return null;
+        }
+
+        if (preg_match('/^(-?\d+)(?:\.(\d+))?$/', var_export($value, true), $matches) !== 1) {
+            return null;
+        }
+
+        $fraction = rtrim($matches[2] ?? '', '0');
+        $digits = $matches[1].$fraction;
+
+        if (strlen(ltrim($digits, '-0')) > 18) {
+            return null;
+        }
+
+        return [(int) $digits, strlen($fraction)];
+    }
+
+    private function scaleDigits(int $digits, int $places): ?int
+    {
+        if ($places === 0) {
+            return $digits;
+        }
+
+        if ($places > 18) {
+            return null;
+        }
+
+        $factor = (int) (10 ** $places);
+
+        return abs($digits) > intdiv(PHP_INT_MAX, $factor) ? null : $digits * $factor;
     }
 
     /**
@@ -1452,9 +1959,9 @@ final class SpecDiffer
                     && $this->oneOfBranchOverlapsRemaining($beforeVariant, $after);
 
                 $this->addChange(
-                    $emptied || $overlapsRemaining
+                    $emptied
                         ? $this->constraintSeverity(false, $context)
-                        : $this->constraintSeverity(! $conjunction, $context),
+                        : ($overlapsRemaining ? 'breaking' : $this->constraintSeverity(! $conjunction, $context)),
                     $pointer,
                     $operation,
                     'schema_variant_removed',
@@ -1478,10 +1985,14 @@ final class SpecDiffer
                 continue;
             }
 
+            $addedOverlaps = $keyword === 'oneOf'
+                && ! $introduced
+                && $this->oneOfBranchOverlapsRemaining($_variant, $before);
+
             $this->addChange(
                 $introduced
                     ? $this->constraintSeverity(true, $context)
-                    : $this->constraintSeverity($conjunction, $context),
+                    : ($addedOverlaps ? 'breaking' : $this->constraintSeverity($conjunction, $context)),
                 $pointer,
                 $operation,
                 'schema_variant_added',
@@ -1699,12 +2210,83 @@ final class SpecDiffer
     }
 
     /**
+     * Unwraps `anyOf`/`oneOf: [{"$ref": "..."}, {"type": "null"}]` when the
+     * outer schema carries no other validation keywords, preserving any outer
+     * annotations (`description`, `default`, `x-*`, …) on the inner `$ref` node.
+     *
+     * @param  array<string, mixed>  $schema
+     * @return array{keyword: string, unwrapped: array<string, mixed>}|null
+     */
+    private function nullableRefWrapper(array $schema): ?array
+    {
+        $hasAnyOf = array_key_exists('anyOf', $schema);
+        $hasOneOf = array_key_exists('oneOf', $schema);
+
+        if ($hasAnyOf === $hasOneOf) {
+            return null;
+        }
+
+        $keyword = $hasAnyOf ? 'anyOf' : 'oneOf';
+
+        foreach (array_keys($schema) as $key) {
+            $key = (string) $key;
+
+            if ($key !== $keyword && ! in_array($key, self::ANNOTATION_SCHEMA_KEYS, true) && ! str_starts_with($key, 'x-')) {
+                return null;
+            }
+        }
+
+        $branches = $this->arrayList($schema[$keyword]);
+
+        if (count($branches) !== 2) {
+            return null;
+        }
+
+        $nullIndex = null;
+
+        foreach ($branches as $index => $branch) {
+            if ($this->isPureNullSchema($branch)) {
+                $nullIndex = $index;
+
+                break;
+            }
+        }
+
+        if ($nullIndex === null) {
+            return null;
+        }
+
+        $refBranch = $branches[$nullIndex === 0 ? 1 : 0];
+
+        if (! is_string($refBranch['$ref'] ?? null)) {
+            return null;
+        }
+
+        $outer = $schema;
+        unset($outer[$keyword]);
+
+        return [
+            'keyword' => $keyword,
+            'unwrapped' => array_merge($outer, $refBranch),
+        ];
+    }
+
+    /** @param array<string, mixed> $schema */
+    private function isPureNullSchema(array $schema): bool
+    {
+        return array_keys($schema) === ['type']
+            && $this->typeList($schema['type']) === ['null'];
+    }
+
+    /**
      * @param  list<array<string, mixed>>  $before
      * @param  list<array<string, mixed>>  $after
      */
     private function comparePositionalSchemas(
         array $before,
         array $after,
+        mixed $beforeItems,
+        mixed $afterItems,
         string $pointer,
         ?string $operation,
         string $context,
@@ -1716,20 +2298,48 @@ final class SpecDiffer
         }
 
         if (count($before) > count($after)) {
+            // Trailing slots dropped: with `items: false` on `after`, arrays of
+            // the old length are now rejected (narrowed); with `items` open
+            // (absent or `true`), those positions become unconstrained (widened).
+            if ($afterItems === false) {
+                $severity = $this->constraintSeverity(true, $context);
+                $type = 'schema_constraint_narrowed';
+            } elseif ($afterItems === true) {
+                $severity = $this->constraintSeverity(false, $context);
+                $type = 'schema_constraint_widened';
+            } else {
+                $severity = 'breaking';
+                $type = 'schema_constraint_narrowed';
+            }
+
             $this->addChange(
-                'breaking',
+                $severity,
                 $pointer,
                 $operation,
-                'schema_variant_removed',
-                'One or more allowed schema variants were removed.',
+                $type,
+                'Positional prefixItems constraints were removed.',
             );
         } elseif (count($after) > count($before)) {
+            // Trailing slots added: with `items: false` on `before`, longer
+            // tuples become valid (widened); with `items` open, previously
+            // unconstrained positions now carry a schema (narrowed).
+            if ($beforeItems === false) {
+                $severity = $this->constraintSeverity(false, $context);
+                $type = 'schema_constraint_widened';
+            } elseif ($beforeItems === true) {
+                $severity = $this->constraintSeverity(true, $context);
+                $type = 'schema_constraint_narrowed';
+            } else {
+                $severity = 'breaking';
+                $type = 'schema_constraint_narrowed';
+            }
+
             $this->addChange(
-                'additive',
+                $severity,
                 $pointer,
                 $operation,
-                'schema_variant_added',
-                'One or more allowed schema variants were added.',
+                $type,
+                'Positional prefixItems constraints were added.',
             );
         }
     }
@@ -2190,7 +2800,7 @@ final class SpecDiffer
                 continue;
             }
 
-            if (($before[$key] ?? null) === ($after[$key] ?? null)) {
+            if ($this->valuesEqual($before[$key] ?? null, $after[$key] ?? null)) {
                 continue;
             }
 
@@ -2415,9 +3025,181 @@ final class SpecDiffer
         return array_values(array_filter($value, 'is_string'));
     }
 
+    /**
+     * Evaluates a numeric/boolean bound transition, including OpenAPI 3.0
+     * boolean `exclusiveMinimum`/`exclusiveMaximum` upgrades to OpenAPI 3.1
+     * numeric bounds.
+     *
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
+     * @return 'same'|'narrowed'|'widened'|'unsafe'
+     */
+    private function evaluateBoundChange(
+        string $key,
+        bool $hasBefore,
+        mixed $old,
+        bool $hasAfter,
+        mixed $new,
+        array $before,
+        array $after,
+        int $narrowingDirection,
+    ): string {
+        if ($key === 'minimum' || $key === 'maximum') {
+            $exclusiveKey = $key === 'minimum' ? 'exclusiveMinimum' : 'exclusiveMaximum';
+
+            if (
+                $hasBefore
+                && ! $hasAfter
+                && ($before[$exclusiveKey] ?? null) === true
+                && $this->isNumericBound($old)
+                && $this->isNumericBound($after[$exclusiveKey] ?? null)
+            ) {
+                return 'same';
+            }
+
+            if (
+                ! $hasBefore
+                && $hasAfter
+                && ($after[$exclusiveKey] ?? null) === true
+                && $this->isNumericBound($new)
+                && $this->isNumericBound($before[$exclusiveKey] ?? null)
+            ) {
+                return 'same';
+            }
+        }
+
+        if (! $hasBefore) {
+            return 'narrowed';
+        }
+
+        if (! $hasAfter) {
+            return 'widened';
+        }
+
+        if ($this->isNumericBound($old) && $this->isNumericBound($new)) {
+            $cmp = $new <=> $old;
+
+            if ($cmp === 0) {
+                return 'same';
+            }
+
+            return $cmp === $narrowingDirection ? 'narrowed' : 'widened';
+        }
+
+        if (is_bool($old) && is_bool($new)) {
+            return $new === true ? 'narrowed' : 'widened';
+        }
+
+        if (
+            in_array($key, ['exclusiveMinimum', 'exclusiveMaximum'], true)
+            && is_bool($old)
+            && $this->isNumericBound($new)
+        ) {
+            return $this->compareBoolToNumericExclusiveBound(
+                $old,
+                (float) $new,
+                $before[$key === 'exclusiveMinimum' ? 'minimum' : 'maximum'] ?? null,
+                $after[$key === 'exclusiveMinimum' ? 'minimum' : 'maximum'] ?? null,
+                $narrowingDirection,
+            );
+        }
+
+        if (
+            in_array($key, ['exclusiveMinimum', 'exclusiveMaximum'], true)
+            && $this->isNumericBound($old)
+            && is_bool($new)
+        ) {
+            $inverse = $this->compareBoolToNumericExclusiveBound(
+                $new,
+                (float) $old,
+                $after[$key === 'exclusiveMinimum' ? 'minimum' : 'maximum'] ?? null,
+                $before[$key === 'exclusiveMinimum' ? 'minimum' : 'maximum'] ?? null,
+                $narrowingDirection,
+            );
+
+            return match ($inverse) {
+                'narrowed' => 'widened',
+                'widened' => 'narrowed',
+                default => $inverse,
+            };
+        }
+
+        return 'unsafe';
+    }
+
+    /**
+     * @return 'same'|'narrowed'|'widened'
+     */
+    private function compareBoolToNumericExclusiveBound(
+        bool $oldFlag,
+        float $newBound,
+        mixed $beforeCompanion,
+        mixed $afterCompanion,
+        int $narrowingDirection,
+    ): string {
+        if (! $this->isNumericBound($beforeCompanion)) {
+            return 'narrowed';
+        }
+
+        $companion = (float) $beforeCompanion;
+
+        if ($oldFlag === true) {
+            $cmp = $newBound <=> $companion;
+
+            if ($cmp === 0) {
+                return 'same';
+            }
+
+            return $cmp === $narrowingDirection ? 'narrowed' : 'widened';
+        }
+
+        // `$oldFlag === false`: previously inclusive `$companion`, now strict `$newBound`.
+        if ($narrowingDirection === 1) {
+            if ($newBound >= $companion) {
+                return 'narrowed';
+            }
+
+            return ($this->isNumericBound($afterCompanion) && (float) $afterCompanion >= $companion)
+                ? 'same'
+                : 'widened';
+        }
+
+        if ($newBound <= $companion) {
+            return 'narrowed';
+        }
+
+        return ($this->isNumericBound($afterCompanion) && (float) $afterCompanion <= $companion)
+            ? 'same'
+            : 'widened';
+    }
+
+    private function isNumericBound(mixed $value): bool
+    {
+        return is_int($value) || is_float($value);
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $properties
+     */
+    private function hasPropertyKey(array $properties, string $name): bool
+    {
+        if (array_key_exists($name, $properties)) {
+            return true;
+        }
+
+        return ctype_digit($name) && array_key_exists((int) $name, $properties);
+    }
+
     /** @return array<string, mixed> */
     private function associativeArray(mixed $value): array
     {
+        if ($value instanceof stdClass) {
+            /** @var array<string, mixed> $vars */
+            $vars = get_object_vars($value);
+
+            return $vars;
+        }
+
         if (! is_array($value)) {
             return [];
         }
@@ -2439,7 +3221,29 @@ final class SpecDiffer
     /** @param array<array-key, mixed> $values */
     private function containsStrict(array $values, mixed $needle): bool
     {
-        return in_array($needle, $values, true);
+        foreach ($values as $candidate) {
+            if ($this->valuesEqual($candidate, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function valuesEqual(mixed $left, mixed $right): bool
+    {
+        if ($left === $right) {
+            return true;
+        }
+
+        if (
+            ($left instanceof stdClass || is_array($left))
+            && ($right instanceof stdClass || is_array($right))
+        ) {
+            return $this->displayValue($left) === $this->displayValue($right);
+        }
+
+        return false;
     }
 
     private function displayValue(mixed $value): string
@@ -2449,14 +3253,16 @@ final class SpecDiffer
         return $encoded === false ? get_debug_type($value) : $encoded;
     }
 
-    private function pointerSegment(string $value): string
+    private function pointerSegment(string|int $value): string
     {
-        return str_replace('.', '\\.', $value);
+        return str_replace('.', '\\.', (string) $value);
     }
 
-    private function joinPointer(string $pointer, string $segment): string
+    private function joinPointer(string $pointer, string|int $segment): string
     {
-        return $pointer === '' ? $segment : $pointer.'.'.$this->pointerSegment($segment);
+        $segmentStr = (string) $segment;
+
+        return $pointer === '' ? $segmentStr : $pointer.'.'.$this->pointerSegment($segmentStr);
     }
 
     private function addChange(

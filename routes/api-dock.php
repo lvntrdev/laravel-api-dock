@@ -6,6 +6,7 @@ use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Route;
 use Lvntr\ApiDock\Http\Controllers\AuthProfileController;
+use Lvntr\ApiDock\Http\Controllers\DiffController;
 use Lvntr\ApiDock\Http\Controllers\ProxyController;
 use Lvntr\ApiDock\Http\Controllers\SpecController;
 use Lvntr\ApiDock\Http\Middleware\ApiDockAccess;
@@ -61,6 +62,10 @@ Route::middleware($middleware)
         Route::get('/spec', SpecController::class)
             ->block($lockSeconds, $waitSeconds)
             ->name('api-dock.spec');
+
+        Route::get('/diff', DiffController::class)
+            ->block($lockSeconds, $waitSeconds)
+            ->name('api-dock.diff');
 
         // Outbound try-it calls are rate limited on top of ApiDockAccess: every
         // request here leaves the server, so the route is a standing SSRF target.

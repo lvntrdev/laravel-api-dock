@@ -8,6 +8,8 @@ use Dedoc\Scramble\Generator;
 use Dedoc\Scramble\Scramble;
 use Lvntr\ApiDock\ApiDockServiceProvider;
 use Lvntr\ApiDock\DocumentTransformers\ApiDockTransformer;
+use Lvntr\ApiDock\Extensions\AiMetadataOperationExtension;
+use Lvntr\ApiDock\Extensions\FeatureOperationExtension;
 
 /**
  * Single entry point for producing the package's OpenAPI document.
@@ -26,11 +28,30 @@ final readonly class DocumentGenerator
     /**
      * @return array<string, mixed>
      */
-    public function __invoke(): array
+    public function __invoke(?string $api = null): array
     {
-        $document = ($this->generator)(
-            Scramble::getGeneratorConfig(ApiDockServiceProvider::scrambleApi()),
-        );
+        $apiName = ($api !== null && $api !== '')
+            ? $api
+            : ApiDockServiceProvider::scrambleApi();
+
+        $config = Scramble::getGeneratorConfig($apiName);
+
+        // Ensure API Dock's operation extensions run even when a named Scramble API
+        // was registered after `Application::booted` (for example in a test).
+        $existing = $config->operationTransformers->all();
+        $missing = array_values(array_filter(
+            [
+                AiMetadataOperationExtension::class,
+                FeatureOperationExtension::class,
+            ],
+            static fn (string $extension): bool => ! in_array($extension, $existing, true),
+        ));
+
+        if ($missing !== []) {
+            $config->withOperationTransformers($missing);
+        }
+
+        $document = ($this->generator)($config);
 
         return $this->transformer->handle($document);
     }

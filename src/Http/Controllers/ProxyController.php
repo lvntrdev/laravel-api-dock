@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lvntr\ApiDock\Http\Controllers;
 
+use GuzzleHttp\Psr7\MultipartStream;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Session;
@@ -25,6 +26,14 @@ final class ProxyController
 {
     /** @var list<string> */
     private const BODYLESS_METHODS = ['GET', 'HEAD'];
+
+    /**
+     * CR, LF, a double quote, a backslash or NUL in a part name/filename would break
+     * out of the quoted Content-Disposition parameter (a trailing backslash escapes the
+     * closing quote for a receiver that unescapes). Refused explicitly rather than
+     * relying on the installed psr7 version to escape it.
+     */
+    private const PART_PARAMETER_FORBIDDEN = '/[\r\n"\\\\\x00]/';
 
     public function __construct(
         private readonly OutboundRequestGuard $guard,
@@ -54,6 +63,19 @@ final class ProxyController
             'headers' => ['sometimes', 'array'],
             'headers.*' => ['nullable', 'string', 'max:4096'],
             'profile' => ['sometimes', 'nullable', 'string', 'max:64'],
+            'body_type' => ['sometimes', 'nullable', 'string', 'in:json,multipart'],
+            'form_fields' => ['sometimes', 'array', 'max:200'],
+            'form_fields.*' => ['array'],
+            'form_fields.*.name' => ['required', 'string', 'max:255', 'not_regex:'.self::PART_PARAMETER_FORBIDDEN],
+            // Nullable: an empty form value is legitimate, and ConvertEmptyStringsToNull turns '' into null.
+            'form_fields.*.value' => ['nullable', 'string', 'max:65535'],
+            'form_files' => ['sometimes', 'array', 'max:10'],
+            'form_files.*' => ['array'],
+            'form_files.*.name' => ['required', 'string', 'max:255', 'not_regex:'.self::PART_PARAMETER_FORBIDDEN],
+            'form_files.*.filename' => ['required', 'string', 'max:255', 'not_regex:'.self::PART_PARAMETER_FORBIDDEN],
+            // `D`: without it `$` also matches before a trailing newline.
+            'form_files.*.content_type' => ['nullable', 'string', 'max:255', 'regex:/^[\w.+-]+\/[\w.+-]+$/D'],
+            'form_files.*.data' => ['nullable', 'string'],
         ]);
 
         $method = strtoupper(trim(is_string($data['method']) ? $data['method'] : ''));
@@ -76,8 +98,25 @@ final class ProxyController
 
         $body = null;
         $contentType = null;
+        $sendsBody = ! in_array($method, self::BODYLESS_METHODS, true);
 
-        if ($request->exists('body') && ! in_array($method, self::BODYLESS_METHODS, true)) {
+        if ($sendsBody && ($data['body_type'] ?? null) === 'multipart') {
+            // The boundary is ours; a client Content-Type would carry a different one.
+            // `body` is ignored in this mode.
+            $headers = self::withoutHeader($headers, 'content-type');
+
+            $built = self::buildMultipart($data['form_fields'] ?? [], $data['form_files'] ?? [], self::maxRequestBytes());
+
+            if ($built instanceof JsonResponse) {
+                return $built;
+            }
+
+            [$body, $contentType] = $built;
+
+            if (strlen($body) > self::maxRequestBytes()) {
+                return self::requestTooLarge();
+            }
+        } elseif ($request->exists('body') && $sendsBody) {
             try {
                 $body = self::encodeBody($request->input('body'));
             } catch (JsonException) {
@@ -85,18 +124,14 @@ final class ProxyController
             }
 
             $contentType = self::headerValue($headers, 'content-type') ?? 'application/json';
+            $headers = self::withoutHeader($headers, 'content-type');
 
             // The cap runs in both directions. A throttle bounds how OFTEN the
             // panel can call out, not how much this server buffers and ships per
             // call, so an unbounded body is memory and egress an operator never
             // agreed to.
-            $maxRequestBytes = self::maxRequestBytes();
-
-            if ($body !== null && strlen($body) > $maxRequestBytes) {
-                return self::error(
-                    'The request body exceeds the configured try-it limit of '.$maxRequestBytes.' bytes.',
-                    Response::HTTP_UNPROCESSABLE_ENTITY,
-                );
+            if ($body !== null && strlen($body) > self::maxRequestBytes()) {
+                return self::requestTooLarge();
             }
         }
 
@@ -254,6 +289,85 @@ final class ProxyController
         } catch (Throwable) {
             return false;
         }
+    }
+
+    /**
+     * Build a multipart/form-data body: fields first, then files.
+     *
+     * The running total of raw bytes is checked while decoding so an oversized
+     * payload is refused before every file is decoded; the caller applies the
+     * authoritative cap to the built string.
+     *
+     * @return array{0: string, 1: string}|JsonResponse
+     */
+    private static function buildMultipart(mixed $fields, mixed $files, int $maxRequestBytes): array|JsonResponse
+    {
+        $elements = [];
+        $total = 0;
+
+        foreach (is_array($fields) ? $fields : [] as $field) {
+            if (! is_array($field) || ! is_string($field['name'] ?? null)) {
+                continue;
+            }
+
+            $value = is_string($field['value'] ?? null) ? $field['value'] : '';
+            $total += strlen($value);
+
+            if ($total > $maxRequestBytes) {
+                return self::requestTooLarge();
+            }
+
+            $elements[] = ['name' => $field['name'], 'contents' => $value];
+        }
+
+        foreach (is_array($files) ? $files : [] as $file) {
+            if (! is_array($file) || ! is_string($file['name'] ?? null) || ! is_string($file['filename'] ?? null)) {
+                continue;
+            }
+
+            $encoded = is_string($file['data'] ?? null) ? $file['data'] : '';
+            $remaining = $maxRequestBytes - $total;
+            // Base64 expands 3 raw bytes into 4 characters (plus optional MIME line
+            // breaks and up to 2 `=` padding bytes). Anything past 1.5x the
+            // remaining budget + 64 bytes cannot decode within the cap and is
+            // refused before allocating the decoded buffer.
+            if (strlen($encoded) > intdiv($remaining * 3 + 1, 2) + 64) {
+                return self::requestTooLarge();
+            }
+
+            $decoded = base64_decode($encoded, true);
+
+            if ($decoded === false) {
+                return self::error('A form file is not valid base64.', Response::HTTP_UNPROCESSABLE_ENTITY);
+            }
+
+            $total += strlen($decoded);
+
+            if ($total > $maxRequestBytes) {
+                return self::requestTooLarge();
+            }
+
+            $contentType = is_string($file['content_type'] ?? null) ? $file['content_type'] : 'application/octet-stream';
+
+            $elements[] = [
+                'name' => $file['name'],
+                'contents' => $decoded,
+                'filename' => $file['filename'],
+                'headers' => ['Content-Type' => $contentType],
+            ];
+        }
+
+        $stream = new MultipartStream($elements);
+
+        return [(string) $stream, 'multipart/form-data; boundary='.$stream->getBoundary()];
+    }
+
+    private static function requestTooLarge(): JsonResponse
+    {
+        return self::error(
+            'The request body exceeds the configured try-it limit of '.self::maxRequestBytes().' bytes.',
+            Response::HTTP_UNPROCESSABLE_ENTITY,
+        );
     }
 
     private static function maxRequestBytes(): int

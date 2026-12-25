@@ -6,6 +6,13 @@
  * rather than a guess the reader would have to notice was wrong.
  */
 
+import {
+  LosslessNumber,
+  isLosslessPlainObject,
+  parseFormJson,
+  stringifyFormJson,
+} from '@/lib/losslessJson'
+
 /** Field names that hold the credential, in the order they are preferred. */
 const TOKEN_KEYS = [
   'access_token',
@@ -70,7 +77,7 @@ function search(value: unknown, depth: number): string | null {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+  return isLosslessPlainObject(value)
 }
 
 /** What a masked value reads as in the stored copy of a response. */
@@ -81,39 +88,371 @@ export const REDACTED = '***'
  * because this list guards what is WRITTEN to web storage rather than what is offered
  * as a profile: a request body's `password` is a secret even though it is never a
  * bearer token.
- *
- * ponytail: name matching only. A password field the schema does not mark and this
- * list does not name is stored as typed; the upgrade path is the schema itself
- * (`format: password`, `writeOnly`), which `classifyInputs` consults first.
  */
 const SECRET_KEYS = new Set([
   ...TOKEN_KEYS,
+  'tokens',
+  'authorization',
   'password',
   'passwd',
+  'passcode',
+  'passphrase',
   'secret',
   'client_secret',
   'api_key',
   'apiKey',
+  'api_token', // Laravel's token guard field.
   'refresh_token',
   'private_key',
+  'recovery_code',
+  'recovery_codes',
+  'backup_code',
+  'backup_codes',
+  'otp',
+  'totp',
+  'hotp',
+  'pin',
+  'cvv',
+  'cvc',
 ].map((name) => name.toLowerCase()))
 
-export function isSecretKey(name: string): boolean {
-  return SECRET_KEYS.has(name.toLowerCase())
+const SECRET_SEGMENTS = new Set([
+  'authorization',
+  'password',
+  'passwords',
+  'passwd',
+  'passcode',
+  'passphrase',
+  'passphrases',
+  'pwd',
+  'secret',
+  'secrets',
+  'otp',
+  'totp',
+  'hotp',
+  'cvv',
+  'cvc',
+  'cvv2',
+  'pin',
+  'bearer',
+  'jwt',
+  'apikey',
+  'privatekey',
+  'secretkey',
+  'credential',
+  'credentials',
+])
+
+const SECRET_KEY_PREFIXES = new Set([
+  'api',
+  'private',
+  'secret',
+  'access',
+  'signing',
+  'encryption',
+  'master',
+  'client',
+  'service',
+  'auth',
+])
+
+const SECRET_CODE_PREFIXES = new Set([
+  'recovery',
+  'backup',
+  'auth',
+  'security',
+  'unlock',
+  'verification',
+  'mfa',
+  'twofactor',
+  'otp',
+  'totp',
+])
+
+const NON_SECRET_TOKEN_COUNT_SEGMENTS = new Set([
+  'count',
+  'total',
+  'max',
+  'min',
+  'limit',
+  'used',
+  'remaining',
+  'prompt',
+  'completion',
+  'input',
+  'output',
+])
+
+const NON_SECRET_EXACT_KEYS = new Set([
+  'token_type',
+  'tokentype',
+  'page_token',
+  'pagetoken',
+  'next_page_token',
+  'nextpagetoken',
+  'prev_page_token',
+  'prevpagetoken',
+  'previous_page_token',
+  'previouspagetoken',
+  'cursor_token',
+  'cursortoken',
+  'continuation_token',
+  'continuationtoken',
+  'sync_token',
+  'synctoken',
+])
+
+const NON_SECRET_TOKEN_PREFIXES = new Set([
+  'page',
+  'cursor',
+  'continuation',
+  'sync',
+])
+
+const BOOLEAN_FLAG_PREFIXES = new Set(['has', 'is', 'requires', 'require', 'can'])
+const BOOLEAN_FLAG_SUFFIXES = new Set(['enabled', 'disabled', 'required', 'expired', 'set', 'verified', 'present'])
+
+/**
+ * Narrower set of request-body keys that represent an explicit authentication
+ * submission (login, registration, OTP verification, or token refresh). Only
+ * these — plus fields marked `format: password` / `writeOnly` in the request
+ * schema — trigger automatic bearer-profile replacement when a 2xx response
+ * returns a token.
+ */
+const AUTH_SUBMISSION_EXACT_KEYS = new Set([
+  'password',
+  'passwd',
+  'passcode',
+  'passphrase',
+  'current_password',
+  'new_password',
+  'password_confirmation',
+  'pwd',
+  'secret',
+  'client_secret',
+  'refresh_token',
+  'api_key',
+  'apikey',
+  'api_token',
+  'private_key',
+  'otp',
+  'otp_code',
+  'totp',
+  'hotp',
+  'pin',
+  'recovery_code',
+  'backup_code',
+])
+
+const AUTH_SUBMISSION_SEGMENTS = new Set([
+  'password',
+  'passwd',
+  'passcode',
+  'passphrase',
+  'pwd',
+  'otp',
+  'totp',
+  'hotp',
+  'pin',
+  'apikey',
+  'privatekey',
+])
+
+function splitKeySegments(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
 }
 
-/** True when the JSON body names a credential anywhere the walk reaches. */
-export function hasSecretKey(body: string): boolean {
+function isBooleanStatusKeyName(segments: readonly string[]): boolean {
+  if (segments.length < 2) {
+    return false
+  }
+
+  const first = segments[0]
+  const last = segments[segments.length - 1]
+
+  return BOOLEAN_FLAG_PREFIXES.has(first) || BOOLEAN_FLAG_SUFFIXES.has(last)
+}
+
+export function isSecretKey(name: string): boolean {
+  const lowered = name.trim().toLowerCase()
+  if (lowered === '' || NON_SECRET_EXACT_KEYS.has(lowered)) {
+    return false
+  }
+
+  const segments = splitKeySegments(name)
+  if (isBooleanStatusKeyName(segments)) {
+    return false
+  }
+
+  if (SECRET_KEYS.has(lowered)) {
+    return true
+  }
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]
+    if (SECRET_SEGMENTS.has(seg)) {
+      return true
+    }
+
+    if (seg === 'token' || seg === 'tokens') {
+      if (i > 0 && NON_SECRET_TOKEN_PREFIXES.has(segments[i - 1])) {
+        continue
+      }
+
+      if (i + 1 < segments.length && segments[i + 1] === 'type') {
+        continue
+      }
+
+      const hasMetricNeighbor = segments.some((s) => NON_SECRET_TOKEN_COUNT_SEGMENTS.has(s))
+      if (!hasMetricNeighbor) {
+        return true
+      }
+    }
+
+    if ((seg === 'key' || seg === 'keys') && i > 0 && SECRET_KEY_PREFIXES.has(segments[i - 1])) {
+      return true
+    }
+
+    if ((seg === 'code' || seg === 'codes') && i > 0 && SECRET_CODE_PREFIXES.has(segments[i - 1])) {
+      return true
+    }
+  }
+
+  return false
+}
+
+export function isAuthSubmissionKey(name: string): boolean {
+  const lowered = name.trim().toLowerCase()
+  if (lowered === '' || NON_SECRET_EXACT_KEYS.has(lowered)) {
+    return false
+  }
+
+  const segments = splitKeySegments(name)
+  if (isBooleanStatusKeyName(segments)) {
+    return false
+  }
+
+  if (AUTH_SUBMISSION_EXACT_KEYS.has(lowered)) {
+    return true
+  }
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]
+    if (AUTH_SUBMISSION_SEGMENTS.has(seg)) {
+      return true
+    }
+
+    if (seg === 'secret' && (segments.length === 1 || (i > 0 && segments[i - 1] === 'client'))) {
+      return true
+    }
+
+    if (seg === 'token' && i > 0 && (segments[i - 1] === 'refresh' || segments[i - 1] === 'api')) {
+      return true
+    }
+
+    if (seg === 'key' && i > 0 && (segments[i - 1] === 'api' || segments[i - 1] === 'private')) {
+      return true
+    }
+
+    if (seg === 'code' && i > 0 && (segments[i - 1] === 'recovery' || segments[i - 1] === 'backup' || segments[i - 1] === 'otp')) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * True only when the parsed request body actually submits a non-empty credential
+ * value (a non-blank string or numeric PIN/OTP) under an authentication field
+ * name. Metadata fields (`device_token`, `token_type`, `page_token`, `csrf_token`)
+ * and boolean flags (`has_password: true`, `pin: false`) never qualify.
+ */
+export function hasSubmittedCredential(
+  body: string,
+  extraKeys: ReadonlySet<string> = new Set(),
+): boolean {
+  const extra = new Set([...extraKeys].map((name) => name.toLowerCase()))
   let parsed: unknown
 
   try {
-    parsed = JSON.parse(body) as unknown
+    parsed = parseFormJson(body)
   } catch {
     return false
   }
 
   try {
-    return containsSecret(parsed)
+    return containsSubmittedCredential(parsed, extra)
+  } catch {
+    return false
+  }
+}
+
+function hasCredentialScalarValue(value: unknown): boolean {
+  if (typeof value === 'string') {
+    return value.trim() !== ''
+  }
+
+  if (typeof value === 'number') {
+    return Number.isFinite(value)
+  }
+
+  if (value instanceof LosslessNumber) {
+    return value.raw !== ''
+  }
+
+  if (Array.isArray(value)) {
+    return value.some((item) => hasCredentialScalarValue(item))
+  }
+
+  if (isRecord(value)) {
+    return Object.values(value).some((nested) => hasCredentialScalarValue(nested))
+  }
+
+  return false
+}
+
+function containsSubmittedCredential(value: unknown, extra: ReadonlySet<string>): boolean {
+  if (Array.isArray(value)) {
+    return value.some((item) => containsSubmittedCredential(item, extra))
+  }
+
+  if (!isRecord(value)) {
+    return false
+  }
+
+  return Object.entries(value).some(([key, nested]) => {
+    const lowered = key.trim().toLowerCase()
+    const isAuthField = !isBooleanStatusKeyName(splitKeySegments(key))
+      && (isAuthSubmissionKey(key) || extra.has(lowered))
+
+    if (isAuthField && hasCredentialScalarValue(nested)) {
+      return true
+    }
+
+    return containsSubmittedCredential(nested, extra)
+  })
+}
+
+/** True when the JSON body names a credential anywhere the walk reaches. */
+export function hasSecretKey(body: string, extraKeys: ReadonlySet<string> = new Set()): boolean {
+  const extra = new Set([...extraKeys].map((name) => name.toLowerCase()))
+  const isBlanked = (key: string): boolean => isSecretKey(key) || extra.has(key.toLowerCase())
+  let parsed: unknown
+
+  try {
+    parsed = parseFormJson(body)
+  } catch {
+    return false
+  }
+
+  try {
+    return containsSecret(parsed, isBlanked)
   } catch {
     // The walk ran out of stack on a deeply nested body. Unwalked means unknown, and
     // unknown is treated as a credential: the caller drops the body rather than
@@ -132,7 +471,7 @@ export function redactTokens(body: string): string {
   let parsed: unknown
 
   try {
-    parsed = JSON.parse(body) as unknown
+    parsed = parseFormJson(body)
   } catch {
     // A body that LOOKS like JSON but does not parse — a truncated payload, most
     // often — can still carry a whole token before the cut. It cannot be walked, so
@@ -142,7 +481,7 @@ export function redactTokens(body: string): string {
   }
 
   try {
-    return JSON.stringify(redactValue(parsed)) ?? body
+    return stringifyFormJson(redactValue(parsed), null)
   } catch {
     // Same stack exhaustion as above, on the response side: a body that could not be
     // masked is not stored at all.
@@ -151,27 +490,67 @@ export function redactTokens(body: string): string {
 }
 
 /**
- * The same request body with every credential value emptied, for the REQUEST side: the
- * draft that outlives a reload keeps the email and the rest of the payload, and the
- * reader retypes only the password. Emptied rather than masked — `***` would be sent as
- * the password if the reader missed it. A body that does not parse is returned as it
- * was, the same answer `hasSecretKey` gives it; one too deep to walk is not kept.
+ * The same request body with every credential value emptied, for the REQUEST side.
  */
-export function blankSecrets(body: string): string {
-  // A body with nothing to empty is kept verbatim: a JSON round trip would round an id
-  // past 2^53 and restore a request that targets a different record.
-  if (!hasSecretKey(body)) {
-    return body
+export function blankSecrets(body: string, extraKeys: ReadonlySet<string> = new Set()): string {
+  const extra = new Set([...extraKeys].map((name) => name.toLowerCase()))
+  const isBlanked = (key: string): boolean => isSecretKey(key) || extra.has(key.toLowerCase())
+  let parsed: unknown
+
+  try {
+    parsed = parseFormJson(body)
+  } catch {
+    return namesCredential(body, extra) ? '' : body
   }
 
   try {
-    // The reader's layout is kept as far as JSON allows: a body typed on one line
-    // restores on one line, anything else as the editor's two-space default.
-    return JSON.stringify(blankValue(JSON.parse(body)), null, body.includes('\n') ? 2 : undefined) ?? ''
+    if (!containsSecret(parsed, isBlanked)) {
+      return body
+    }
+
+    return stringifyFormJson(
+      blankValue(parsed, isBlanked),
+      body.includes('\n') ? 2 : null,
+    )
   } catch {
-    // Too deep to walk, the same case `hasSecretKey` answers with true: not kept.
     return ''
   }
+}
+
+const INCOMPLETE_CREDENTIAL_PREFIXES = [
+  'passw',
+  'passphr',
+  'passcod',
+  'secret',
+  'credent',
+  'authoriz',
+  'apikey',
+  'api_key',
+  'privatekey',
+  'private_key',
+  'recovery_cod',
+  'backup_cod',
+]
+
+function namesCredential(body: string, extra: ReadonlySet<string>): boolean {
+  if (body.includes('\\u')) {
+    return true
+  }
+
+  const words = body.match(/[A-Za-z0-9_.-]+/g) ?? []
+
+  for (const word of words) {
+    const lowered = word.toLowerCase()
+    if (isSecretKey(word) || (lowered !== '' && extra.has(lowered))) {
+      return true
+    }
+
+    if (INCOMPLETE_CREDENTIAL_PREFIXES.some((prefix) => lowered.startsWith(prefix))) {
+      return true
+    }
+  }
+
+  return false
 }
 
 function looksLikeJson(body: string): boolean {
@@ -180,18 +559,9 @@ function looksLikeJson(body: string): boolean {
   return first === '{' || first === '['
 }
 
-// Neither walk below is depth-limited, unlike the token DISCOVERY above: a credential
-// four levels down is offered as a profile no more, but it must still never reach
-// storage. The bodies these run on are already capped by their callers.
-//
-// ponytail: recursive, so a body nested deeper than the JS stack allows (a few
-// thousand levels — well inside the size cap) raises `RangeError`. Both callers catch
-// it and discard the body, which is the safe direction; an iterative walk is the
-// upgrade path if a real payload ever nests that deep.
-function containsSecret(value: unknown): boolean {
-  // Arrays are walked too: a list of accounts hides the same field one level deeper.
+function containsSecret(value: unknown, isBlanked: (key: string) => boolean = isSecretKey): boolean {
   if (Array.isArray(value)) {
-    return value.some((item) => containsSecret(item))
+    return value.some((item) => containsSecret(item, isBlanked))
   }
 
   if (!isRecord(value)) {
@@ -199,41 +569,49 @@ function containsSecret(value: unknown): boolean {
   }
 
   return Object.entries(value).some(
-    ([key, nested]) => isSecretKey(key) || containsSecret(nested),
+    ([key, nested]) => isBlanked(key) || containsSecret(nested, isBlanked),
   )
 }
 
-function redactValue(value: unknown): unknown {
+function redactValue(value: unknown, forceMask = false): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item))
+    return value.map((item) => redactValue(item, forceMask))
   }
 
   if (!isRecord(value)) {
+    if (forceMask && value !== null && value !== undefined) {
+      return REDACTED
+    }
+
     return value
   }
 
   return Object.fromEntries(Object.entries(value).map(([key, nested]) => {
-    // A numeric credential (a PIN, a one-time code) is masked as well; an object under
-    // a credential name is walked instead, so `access_token: { token }` still loses the
-    // string inside it.
-    const scalar = typeof nested === 'string' || typeof nested === 'number'
+    const secret = forceMask || isSecretKey(key)
 
-    return [key, isSecretKey(key) && scalar ? REDACTED : redactValue(nested)]
+    if (
+      secret
+      && nested !== null
+      && nested !== undefined
+      && (nested instanceof LosslessNumber || typeof nested !== 'object')
+    ) {
+      return [key, REDACTED]
+    }
+
+    return [key, redactValue(nested, secret)]
   }))
 }
 
-function blankValue(value: unknown): unknown {
+function blankValue(value: unknown, isBlanked: (key: string) => boolean): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => blankValue(item))
+    return value.map((item) => blankValue(item, isBlanked))
   }
 
   if (!isRecord(value)) {
     return value
   }
 
-  // Unlike the response side, the WHOLE value under a credential name goes, whatever its
-  // shape: `password: { value: '…' }` must not keep the string one level down.
   return Object.fromEntries(Object.entries(value).map(([key, nested]) => {
-    return [key, isSecretKey(key) ? '' : blankValue(nested)]
+    return [key, isBlanked(key) ? '' : blankValue(nested, isBlanked)]
   }))
 }

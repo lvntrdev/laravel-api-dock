@@ -22,6 +22,7 @@ it('merges path query header and body inputs with the correct required names', f
                     ['name' => 'locale', 'in' => 'header', 'required' => false, 'schema' => ['type' => 'string']],
                 ],
                 'requestBody' => [
+                    'required' => true,
                     'content' => [
                         'application/json' => [
                             'schema' => [
@@ -127,6 +128,7 @@ it('renames a colliding body property without overwriting either source', functi
                     ['name' => 'term', 'in' => 'query', 'required' => true, 'schema' => ['type' => 'string']],
                 ],
                 'requestBody' => [
+                    'required' => true,
                     'content' => [
                         'application/json' => [
                             'schema' => [
@@ -309,6 +311,7 @@ it('keeps an integer-like body property name in the encoded properties object', 
             'post' => [
                 'operationId' => 'legacy',
                 'requestBody' => [
+                    'required' => true,
                     'content' => [
                         'application/json' => [
                             'schema' => [
@@ -357,6 +360,7 @@ it('spreads a composed request body instead of nesting it under one property', f
             'post' => [
                 'operationId' => 'createInvoice',
                 'requestBody' => [
+                    'required' => true,
                     'content' => [
                         'application/json' => [
                             'schema' => [
@@ -435,3 +439,184 @@ function mcpExporterDocument(array $paths): array
         'paths' => $paths,
     ];
 }
+
+it('exports an optional body with inner required fields as one optional body argument', function (): void {
+    $bodySchema = [
+        'type' => 'object',
+        'properties' => ['reason' => ['type' => 'string'], 'note' => ['type' => 'string']],
+        'required' => ['reason'],
+    ];
+    $schema = (new McpToolExporter)->export(mcpExporterDocument([
+        '/orders/{id}/cancel' => [
+            'post' => [
+                'operationId' => 'cancelOrder',
+                'parameters' => [['name' => 'id', 'in' => 'path', 'schema' => ['type' => 'integer']]],
+                'requestBody' => [
+                    'required' => false,
+                    'content' => ['application/json' => ['schema' => $bodySchema]],
+                ],
+            ],
+        ],
+    ]))[0]['inputSchema'];
+
+    expect(array_keys($schema['properties']))->toBe(['id', 'body'])
+        ->and($schema['properties']['body'])->toBe($bodySchema)
+        ->and($schema['properties']['body']['required'])->toBe(['reason'])
+        ->and($schema['required'])->toBe(['id'])
+        ->and($schema['required'])->not->toContain('reason')
+        ->and($schema['required'])->not->toContain('body');
+});
+
+it('keeps spreading a required body even when it names required fields', function (): void {
+    $schema = (new McpToolExporter)->export(mcpExporterDocument([
+        '/orders/{id}/cancel' => [
+            'post' => [
+                'operationId' => 'cancelOrder',
+                'requestBody' => [
+                    'required' => true,
+                    'content' => ['application/json' => ['schema' => [
+                        'type' => 'object',
+                        'properties' => ['reason' => ['type' => 'string']],
+                        'required' => ['reason'],
+                    ]]],
+                ],
+            ],
+        ],
+    ]))[0]['inputSchema'];
+
+    expect(array_keys($schema['properties']))->toBe(['reason'])
+        ->and($schema['required'])->toBe(['reason']);
+});
+
+it('keeps spreading an optional body that names no required fields', function (): void {
+    $schema = (new McpToolExporter)->export(mcpExporterDocument([
+        '/orders/{id}/cancel' => [
+            'post' => [
+                'operationId' => 'cancelOrder',
+                'requestBody' => [
+                    'required' => false,
+                    'content' => ['application/json' => ['schema' => [
+                        'type' => 'object',
+                        'properties' => ['reason' => ['type' => 'string']],
+                    ]]],
+                ],
+            ],
+        ],
+    ]))[0]['inputSchema'];
+
+    expect(array_keys($schema['properties']))->toBe(['reason'])
+        ->and($schema['required'])->toBe([]);
+});
+
+it('reads +json, form-urlencoded, and multipart requestBody schemas when application/json is absent', function (): void {
+    $exporter = new McpToolExporter;
+
+    $bindings = $exporter->exportBindings(mcpExporterDocument([
+        '/jsonapi-items' => [
+            'post' => [
+                'operationId' => 'createJsonApiItem',
+                'requestBody' => [
+                    'required' => true,
+                    'content' => [
+                        'application/vnd.api+json' => [
+                            'schema' => [
+                                'type' => 'object',
+                                'properties' => ['title' => ['type' => 'string']],
+                                'required' => ['title'],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+        '/oauth-token' => [
+            'post' => [
+                'operationId' => 'issueToken',
+                'requestBody' => [
+                    'required' => true,
+                    'content' => [
+                        'application/x-www-form-urlencoded' => [
+                            'schema' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'grant_type' => ['type' => 'string'],
+                                    'scope' => ['type' => 'string'],
+                                ],
+                                'required' => ['grant_type'],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+        '/uploads' => [
+            'post' => [
+                'operationId' => 'uploadDocument',
+                'requestBody' => [
+                    'required' => true,
+                    'content' => [
+                        'multipart/form-data' => [
+                            'schema' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'caption' => ['type' => 'string'],
+                                ],
+                                'required' => ['caption'],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ]));
+
+    expect($bindings)->toHaveCount(3)
+        ->and($bindings[0]['bodyContentType'])->toBe('application/vnd.api+json')
+        ->and(array_keys($bindings[0]['tool']['inputSchema']['properties']))->toBe(['title'])
+        ->and($bindings[1]['bodyContentType'])->toBe('application/x-www-form-urlencoded')
+        ->and(array_keys($bindings[1]['tool']['inputSchema']['properties']))->toBe(['grant_type', 'scope'])
+        ->and($bindings[2]['bodyContentType'])->toBe('multipart/form-data')
+        ->and(array_keys($bindings[2]['tool']['inputSchema']['properties']))->toBe(['caption']);
+});
+
+it('leaves an operation that uploads a file out of the tools at any depth of the multipart schema', function (): void {
+    $file = ['type' => 'string', 'format' => 'binary', 'contentMediaType' => 'application/octet-stream'];
+    $operation = static fn (string $id, string $mediaType, array $properties): array => ['post' => [
+        'operationId' => $id,
+        'requestBody' => [
+            'required' => true,
+            'content' => [$mediaType => ['schema' => ['type' => 'object', 'properties' => $properties]]],
+        ],
+    ]];
+
+    $tools = (new McpToolExporter)->export(mcpExporterDocument([
+        '/avatar' => $operation('uploadAvatar', 'multipart/form-data', ['avatar' => $file]),
+        '/gallery' => $operation('uploadGallery', 'multipart/form-data; boundary=x', [
+            'photos' => ['type' => 'array', 'items' => ['type' => 'object', 'properties' => ['image' => $file]]],
+        ]),
+        '/caption' => $operation('saveCaption', 'multipart/form-data', ['caption' => ['type' => 'string']]),
+        '/blob' => $operation('saveBlob', 'application/json', ['blob' => ['type' => 'string', 'format' => 'binary']]),
+    ]));
+
+    expect(array_column($tools, 'name'))->toBe(['saveCaption', 'saveBlob']);
+});
+
+it('exports a multipart operation whose media-typed field is text-encoded and skips the raw binary form', function (): void {
+    $operation = static fn (string $id, array $field): array => ['post' => [
+        'operationId' => $id,
+        'requestBody' => [
+            'required' => true,
+            'content' => ['multipart/form-data' => ['schema' => [
+                'type' => 'object',
+                'properties' => ['image' => $field],
+            ]]],
+        ],
+    ]];
+
+    $tools = (new McpToolExporter)->export(mcpExporterDocument([
+        '/encoded' => $operation('saveEncoded', ['type' => 'string', 'contentEncoding' => 'base64', 'contentMediaType' => 'image/png']),
+        '/raw' => $operation('uploadRaw', ['contentMediaType' => 'image/png']),
+    ]));
+
+    expect(array_column($tools, 'name'))->toBe(['saveEncoded']);
+});

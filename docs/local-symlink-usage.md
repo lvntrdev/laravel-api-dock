@@ -63,7 +63,7 @@ composer show lvntr/api-dock | grep versions
 ## Unlink it (back to the old version)
 
 1. Revert the requirement to the version constraint you noted above (e.g.
-   `"^0.0.5"`).
+   `"~0.0.9"`).
 2. Remove only the `path` entry from `repositories`. Keep the `vcs` entry
    from [Installation](../README.md#installation) — the package is not on
    Packagist, so without it Composer cannot find the package. If you

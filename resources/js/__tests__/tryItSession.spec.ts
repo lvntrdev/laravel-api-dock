@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import type { OpenApiDocument } from '@/types/openapi'
+
 const STORAGE_KEY = 'api-dock:try-it'
 
 const DRAFT_KEY = 'api-dock:try-it-draft'
@@ -224,6 +226,157 @@ describe('try-it session persistence', () => {
     expect(session.operationInputs.value).toEqual({})
     expect(serialized).not.toContain('p-4711')
     expect(JSON.parse(serialized).operations).toBeUndefined()
+  })
+})
+
+describe('body credential names', () => {
+  const bodyDocument: OpenApiDocument = {
+    components: {
+      schemas: {
+        Passphrase: { type: 'string', format: 'password', writeOnly: true },
+        Credentials: {
+          type: 'object',
+          properties: {
+            email: { type: 'string' },
+            passphrase: { $ref: '#/components/schemas/Passphrase' },
+          },
+        },
+        // Self-referencing twice over: through array items and through a direct field.
+        Node: {
+          type: 'object',
+          properties: {
+            label: { type: 'string' },
+            node_key: { type: 'string', writeOnly: true },
+            children: { type: 'array', items: { $ref: '#/components/schemas/Node' } },
+            parent: { $ref: '#/components/schemas/Node' },
+          },
+        },
+        Signup: {
+          allOf: [
+            { $ref: '#/components/schemas/Credentials' },
+            {
+              type: 'object',
+              properties: {
+                recovery_code: { type: 'string', writeOnly: true },
+                profile: {
+                  type: 'object',
+                  properties: {
+                    nickname: { type: 'string' },
+                    pin: { type: 'string', format: 'password' },
+                  },
+                },
+                devices: {
+                  type: 'array',
+                  items: { type: 'object', properties: { unlock_code: { type: 'string', writeOnly: true } } },
+                },
+                vault: {
+                  type: 'object',
+                  additionalProperties: { type: 'object', properties: { vault_key: { format: 'password' } } },
+                },
+                backup: { anyOf: [{ type: 'string', format: 'password' }, { type: 'null' }] },
+                login: { oneOf: [{ type: 'object', properties: { otp: { type: 'string', writeOnly: true } } }] },
+                tree: { $ref: '#/components/schemas/Node' },
+              },
+            },
+          ],
+        },
+      },
+    },
+  }
+
+  it('collects marked names through refs, allOf, nesting, items, maps, unions and cycles', async () => {
+    const { bodySecretNames } = await import('@/lib/tryItSession')
+
+    expect([...bodySecretNames({ $ref: '#/components/schemas/Signup' }, bodyDocument)].sort()).toEqual([
+      'backup',
+      'node_key',
+      'otp',
+      'passphrase',
+      'pin',
+      'recovery_code',
+      'unlock_code',
+      'vault_key',
+    ])
+  })
+
+  it('returns no names for a missing or dangling schema', async () => {
+    const { bodySecretNames } = await import('@/lib/tryItSession')
+
+    expect(bodySecretNames(undefined, bodyDocument).size).toBe(0)
+    expect(bodySecretNames({ $ref: '#/components/schemas/Missing' }, bodyDocument).size).toBe(0)
+  })
+
+  it('empties a body field the schema marks although no built-in name covers it', async () => {
+    const { bodySecretNames, classifyInputs } = await import('@/lib/tryItSession')
+    const customDoc: OpenApiDocument = {
+      components: {
+        schemas: {
+          Codename: { type: 'string', format: 'password', writeOnly: true },
+          CustomCredentials: {
+            type: 'object',
+            properties: {
+              email: { type: 'string' },
+              codename: { $ref: '#/components/schemas/Codename' },
+            },
+          },
+        },
+      },
+    }
+    const names = bodySecretNames({ $ref: '#/components/schemas/CustomCredentials' }, customDoc)
+
+    expect(classifyInputs(
+      { parameters: {}, body: '{"email":"a@b.test","codename":"review-secret"}' },
+      [],
+      undefined,
+      names,
+    ).body).toBe('{"email":"a@b.test","codename":""}')
+    // A half-typed body naming the marked field is not kept at all.
+    expect(classifyInputs({ parameters: {}, body: '{"codename":"hunter2"' }, [], undefined, names).body)
+      .toBe('')
+    // Without the schema's names the built-in list alone decides.
+    expect(classifyInputs({ parameters: {}, body: '{"codename":"hunter2"}' }, [], undefined).body)
+      .toBe('{"codename":"hunter2"}')
+  })
+
+  it('detects OAS 3.1 sibling secret markers on $ref, chained $refs, and $ref parameter schemas', async () => {
+    const { bodySecretNames, classifyInputs } = await import('@/lib/tryItSession')
+    const doc: OpenApiDocument = {
+      openapi: '3.1.0',
+      components: {
+        schemas: {
+          PlainCode: { type: 'string', minLength: 4 },
+          SecretCode: { type: 'string', format: 'password', writeOnly: true },
+          AliasedCode: { $ref: '#/components/schemas/SecretCode' },
+          UnlockBody: {
+            type: 'object',
+            properties: {
+              pin: { $ref: '#/components/schemas/PlainCode', format: 'password', writeOnly: true } as unknown as { $ref: string },
+              passphrase: { $ref: '#/components/schemas/AliasedCode' },
+            },
+          },
+        },
+      },
+    }
+
+    const names = bodySecretNames({ $ref: '#/components/schemas/UnlockBody' }, doc)
+    expect([...names].sort()).toEqual(['passphrase', 'pin'])
+
+    const classified = classifyInputs(
+      {
+        parameters: { 'query:pin': '4321-secret', 'query:page': '2' },
+        body: '{"pin":"9988","passphrase":"chained-secret"}',
+      },
+      [
+        { name: 'pin', in: 'query', schema: { $ref: '#/components/schemas/AliasedCode' } },
+        { name: 'page', in: 'query', schema: { type: 'integer' } },
+      ],
+      undefined,
+      names,
+      doc,
+    )
+
+    expect(classified.parameters).toEqual({ 'query:page': '2' })
+    expect(classified.body).toBe('{"pin":"","passphrase":""}')
   })
 })
 

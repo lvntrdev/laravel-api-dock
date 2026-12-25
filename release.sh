@@ -176,7 +176,6 @@ fi
 echo "Yeni sürüm:   $TAG"
 
 # --- 5. kalite kapısı ---
-# PHPStan bilerek DIŞARIDA: src'de önceden var olan hatalar release'i bloklamamalı.
 if [ "$NO_VERIFY" -eq 1 ]; then
   printf '%s--no-verify → test/build kapısı atlandı.%s\n' "$C_DIM" "$C_RST"
 else
@@ -200,8 +199,14 @@ else
   step "Pint (kod stili)"
   vendor/bin/pint --test || die "Pint başarısız. 'vendor/bin/pint' çalıştır, commit'le."
 
+  step "PHPStan (statik analiz)"
+  vendor/bin/phpstan analyse --no-progress --memory-limit=1G || die "PHPStan başarısız."
+
   step "Pest (PHP testleri)"
   vendor/bin/pest --testsuite="Api Dock" || die "PHP testleri başarısız."
+
+  step "TypeScript / Vue tip denetimi"
+  npm run typecheck --silent || die "Tip denetimi başarısız."
 
   step "Vitest (frontend testleri)"
   npm run test --silent || die "Frontend testleri başarısız."

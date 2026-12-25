@@ -510,3 +510,108 @@ it('rejects a scheme that is not http or https', function (string $url): void {
     'https://user:dummy@api.example.com/x',
     'file://api.example.com/x',
 ]);
+
+it('builds a multipart body from form fields and base64 files', function (): void {
+    Http::fake(['*' => Http::response('{"ok":true}', 200)]);
+
+    $bytes = "\x89PNG\r\n\x00\xffdummy";
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        // Ignored in multipart mode.
+        'body' => '{"ignored":true}',
+        'form_fields' => [['name' => 'title', 'value' => 'dummy-title']],
+        'form_files' => [[
+            'name' => 'avatar',
+            'filename' => 'avatar.png',
+            'content_type' => 'image/png',
+            'data' => base64_encode($bytes),
+        ]],
+    ])->assertOk();
+
+    Http::assertSent(static function (ClientRequest $request) use ($bytes): bool {
+        $contentType = $request->header('Content-Type')[0] ?? '';
+
+        if (! $request->isMultipart() || preg_match('/^multipart\/form-data; boundary=(\S+)$/', $contentType, $match) !== 1) {
+            return false;
+        }
+
+        $body = $request->body();
+
+        return str_contains($body, '--'.$match[1])
+            && str_contains($body, 'name="title"')
+            && str_contains($body, 'dummy-title')
+            && str_contains($body, 'name="avatar"; filename="avatar.png"')
+            && str_contains($body, 'Content-Type: image/png')
+            && str_contains($body, $bytes)
+            && ! str_contains($body, 'ignored')
+            // Fields first, then files.
+            && strpos($body, 'name="title"') < strpos($body, 'name="avatar"');
+    });
+});
+
+it('forwards multipart text values without trimming them', function (): void {
+    Http::fake(['*' => Http::response('{"ok":true}', 200)]);
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'body_type' => 'multipart',
+        'form_fields' => [['name' => 'note', 'value' => '  dummy-note  ']],
+    ])->assertOk();
+
+    Http::assertSent(static fn (ClientRequest $request): bool => str_contains($request->body(), "\r\n\r\n  dummy-note  \r\n"));
+});
+
+it('replaces a client content type with the multipart boundary header', function (): void {
+    Http::fake(['*' => Http::response('{"ok":true}', 200)]);
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/upload',
+        'headers' => ['content-type' => 'application/json'],
+        'body_type' => 'multipart',
+        'form_fields' => [['name' => 'title', 'value' => 'dummy-title']],
+    ])->assertOk();
+
+    Http::assertSent(static function (ClientRequest $request): bool {
+        $values = $request->header('Content-Type');
+
+        return count($values) === 1 && str_starts_with($values[0], 'multipart/form-data; boundary=');
+    });
+});
+
+it('keeps the json body path unchanged when no body type is given', function (): void {
+    Http::fake(['*' => Http::response('{"ok":true}', 200)]);
+
+    $this->postJson('/api-dock/try-it', [
+        'method' => 'POST',
+        'url' => 'https://api.example.com/things',
+        'body' => '{"metadata":{}}',
+        'form_fields' => [['name' => 'title', 'value' => 'dummy-title']],
+    ])->assertOk();
+
+    Http::assertSent(static fn (ClientRequest $request): bool => $request->body() === '{"metadata":{}}'
+        && ! $request->isMultipart()
+        && $request->header('Content-Type') === ['application/json']);
+});
+
+it('sanitises non-UTF-8 upstream response headers instead of throwing a 500 JsonResponse error', function (): void {
+    // ISO-8859-1 byte 0xF6 ('ö') is invalid UTF-8 and caused json_encode() in JsonResponse to fail with 500.
+    $latin1Header = "attachment; filename=\"\xF6zet.pdf\"";
+    Http::fake([
+        '*' => Http::response('{"ok":true}', 200, [
+            'Content-Disposition' => $latin1Header,
+        ]),
+    ]);
+
+    $response = $this->postJson('/api-dock/try-it', [
+        'method' => 'GET',
+        'url' => 'https://api.example.com/report',
+    ]);
+
+    $response->assertOk();
+    expect($response->json('headers.Content-Disposition.0'))->toContain('özet.pdf');
+});

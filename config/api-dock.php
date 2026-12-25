@@ -6,6 +6,10 @@ return [
     'enabled' => true, // Enable the API Dock HTTP surface.
     'route_prefix' => 'api-dock', // Prefix used by all package routes.
     'scramble_api' => 'default', // Which Scramble API this package documents. 'default' is the one a bare Scramble::configure() sets up, so your route filter, servers and transformers apply here too. Name a registered API to document that one instead.
+    // Optional map (or list) of Scramble APIs exposed in the panel's API switcher and
+    // cached together during `php artisan optimize`, e.g. `['default' => 'API v1', 'v2' => 'API v2']`.
+    // Leave empty to expose only `scramble_api` above with no switcher UI.
+    'apis' => [],
     'middleware' => ['web'], // Host middleware applied before API Dock access checks.
     'include_generation_timestamp' => false, // Stamp the generation time into the document. Off by default: it makes every regeneration a diff.
 
@@ -46,6 +50,13 @@ return [
 
     'snapshot' => [
         'path' => storage_path('api-dock/openapi.json'), // Stored OpenAPI snapshot used by diff commands.
+    ],
+
+    'cache' => [
+        // Compiled OpenAPI document served by `/api-dock/spec` and `/api-dock/diff` when
+        // written by `php artisan api-dock:cache` (or `php artisan optimize`). Console
+        // commands always inspect live code so CI gates never read a stale cached spec.
+        'path' => base_path('bootstrap/cache/api-dock.json'),
     ],
 
     'try_it' => [

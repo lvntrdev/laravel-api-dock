@@ -2,7 +2,12 @@ import { ref } from 'vue'
 
 import { t } from '@/lib/i18n'
 import type { TryItProfile } from '@/lib/tryIt'
-import { discardMissingProfile, selectedProfileId, switchProfile } from '@/lib/tryItSession'
+import {
+  currentSessionApi,
+  discardMissingProfile,
+  selectedProfileIdOf,
+  switchProfile,
+} from '@/lib/tryItSession'
 
 export interface StoredTryItProfile extends TryItProfile {
   server_variables?: Record<string, string>
@@ -30,6 +35,12 @@ export interface ProfileCredentialInput {
   scheme: TryItProfile['scheme']
   credential: string
   credentialHeader: string
+  /**
+   * Ties the profile to what produced it (an operation key for an auto-saved login). The
+   * server atomically replaces every profile carrying the same source and reports their
+   * ids in `replaced`. Manual profiles send none, so they are never replaced.
+   */
+  source?: string
 }
 
 export interface ProfileEndpoint {
@@ -50,10 +61,16 @@ export const profileDenied = ref('')
 
 // Both panels load on mount, so two requests can be in flight at once. An older answer
 // landing last would replace a newer list and then drop the selection through
-// discardMissingProfile, so only the newest generation is allowed to write.
+// discardMissingProfile, so only the newest load generation is allowed to write, while
+// concurrent `createProfile` / `deleteProfile` mutations are merged so neither existing
+// server profiles nor newly created local profiles are dropped.
 let loadGeneration = 0
+let resetEpoch = 0
+const locallyCreatedProfiles = new Map<string, StoredTryItProfile>()
+const deletedOrReplacedIds = new Set<string>()
 
 export async function loadProfiles(target: ProfileEndpoint): Promise<void> {
+  const epoch = resetEpoch
   const generation = ++loadGeneration
   loadingProfiles.value = true
   profileError.value = ''
@@ -65,7 +82,7 @@ export async function loadProfiles(target: ProfileEndpoint): Promise<void> {
     })
     const payload = await readPayload(response)
 
-    if (generation !== loadGeneration) {
+    if (epoch !== resetEpoch || generation !== loadGeneration) {
       return
     }
 
@@ -77,16 +94,35 @@ export async function loadProfiles(target: ProfileEndpoint): Promise<void> {
     // The list being replaced still knows a selected profile this one lost, so its
     // values can be released rather than left behind for the next credential.
     const known = profiles.value
-    profiles.value = Array.isArray(payload.profiles)
-      ? payload.profiles.map(withServerVariableMap).filter(isTryItProfile)
+    const fetched = Array.isArray(payload.profiles)
+      ? payload.profiles
+          .map(withServerVariableMap)
+          .filter(isTryItProfile)
+          .filter((profile) => !deletedOrReplacedIds.has(profile.id))
       : []
+
+    const seenIds = new Set(fetched.map((profile) => profile.id))
+    const merged = [...fetched]
+
+    for (const [id, created] of locallyCreatedProfiles.entries()) {
+      if (deletedOrReplacedIds.has(id)) {
+        continue
+      }
+
+      if (!seenIds.has(id)) {
+        merged.push(created)
+        seenIds.add(id)
+      }
+    }
+
+    profiles.value = merged
     discardMissingProfile(profiles.value.map((profile) => profile.id), known)
   } catch {
-    if (generation === loadGeneration) {
+    if (epoch === resetEpoch && generation === loadGeneration) {
       profileError.value = t('tryIt.profileLoadError')
     }
   } finally {
-    if (generation === loadGeneration) {
+    if (epoch === resetEpoch && generation === loadGeneration) {
       loadingProfiles.value = false
     }
   }
@@ -108,6 +144,11 @@ export async function createProfile(
     return null
   }
 
+  const epoch = resetEpoch
+  // The surface the save started on. The reader can switch API while it is pending, and
+  // the created profile belongs to this one: applied to whichever is on screen when the
+  // response lands, it would point that API's requests at this one's base URL.
+  const originApi = currentSessionApi()
   profileError.value = ''
   const requestBody = JSON.stringify({
     label: input.label || undefined,
@@ -116,6 +157,7 @@ export async function createProfile(
     scheme: input.scheme,
     credential: input.credential,
     credential_header: input.scheme === 'header' ? input.credentialHeader : undefined,
+    source: input.source || undefined,
   })
 
   try {
@@ -126,6 +168,10 @@ export async function createProfile(
       body: requestBody,
     })
     const payload = await readPayload(response)
+
+    if (epoch !== resetEpoch) {
+      return null
+    }
 
     if (!response.ok) {
       fail(response.status, payload, t('tryIt.profileCreateError'))
@@ -143,9 +189,25 @@ export async function createProfile(
       return null
     }
 
-    const previous = profiles.value.find((profile) => profile.id === selectedProfileId.value)
-    profiles.value = [...profiles.value, created]
-    switchProfile(created, previous, variableDefaults)
+    // Read before the list changes: a replaced profile may be the selected one, and its
+    // base URL and variables must be released exactly as on a delete, or the new token
+    // would be sent to the old profile's target.
+    const previousId = selectedProfileIdOf(originApi)
+    const previous = profiles.value.find((profile) => profile.id === previousId)
+    const replaced = replacedIds(payload.replaced)
+
+    for (const oldId of replaced) {
+      deletedOrReplacedIds.add(oldId)
+      locallyCreatedProfiles.delete(oldId)
+    }
+    deletedOrReplacedIds.delete(created.id)
+    locallyCreatedProfiles.set(created.id, created)
+
+    profiles.value = [
+      ...profiles.value.filter((profile) => !replaced.includes(profile.id) && profile.id !== created.id),
+      created,
+    ]
+    switchProfile(created, previous, variableDefaults, originApi)
 
     return created
   } catch {
@@ -161,6 +223,7 @@ export async function deleteProfile(
   id: string,
   variableDefaults: Readonly<Record<string, string>>,
 ): Promise<void> {
+  const epoch = resetEpoch
   profileError.value = ''
 
   try {
@@ -170,11 +233,18 @@ export async function deleteProfile(
       headers: mutationHeaders(target),
     })
 
+    if (epoch !== resetEpoch) {
+      return
+    }
+
     if (!response.ok) {
       fail(response.status, await readPayload(response), t('tryIt.profileDeleteError'))
 
       return
     }
+
+    deletedOrReplacedIds.add(id)
+    locallyCreatedProfiles.delete(id)
 
     const known = profiles.value
     profiles.value = profiles.value.filter((profile) => profile.id !== id)
@@ -184,13 +254,18 @@ export async function deleteProfile(
     // not inherit them.
     discardMissingProfile(profiles.value.map((profile) => profile.id), known, variableDefaults)
   } catch {
-    profileError.value = t('tryIt.profileDeleteError')
+    if (epoch === resetEpoch) {
+      profileError.value = t('tryIt.profileDeleteError')
+    }
   }
 }
 
 export function resetProfiles(): void {
   // A request still in flight must not repopulate the list it was reset out of.
+  resetEpoch += 1
   loadGeneration += 1
+  locallyCreatedProfiles.clear()
+  deletedOrReplacedIds.clear()
   profiles.value = []
   loadingProfiles.value = false
   profileError.value = ''
@@ -262,6 +337,10 @@ async function readPayload(response: Response): Promise<Record<string, unknown>>
   } catch {
     return {}
   }
+}
+
+function replacedIds(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

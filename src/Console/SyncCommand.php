@@ -14,16 +14,42 @@ use Lvntr\ApiDock\Support\SpecDiffResult;
 final class SyncCommand extends Command
 {
     protected $signature = 'api-dock:sync
-        {--check : Exit with code 1 on breaking changes and do not write the snapshot}';
+        {--check : Exit with code 1 on breaking changes and do not write the snapshot}
+        {--api= : Scramble API name to inspect (defaults to api-dock.scramble_api)}';
 
     protected $description = 'Regenerate, compare, and store the API Dock OpenAPI snapshot';
 
     public function handle(DocumentGenerator $documentGenerator): int
     {
-        $document = $documentGenerator();
+        $rawApi = $this->option('api');
+        $api = is_string($rawApi) && trim($rawApi) !== '' ? trim($rawApi) : null;
 
-        $snapshot = OpenApiSnapshot::fromConfig();
-        $result = (new SpecDiffer)->diff($snapshot->read() ?? [], $document);
+        $document = $documentGenerator($api);
+
+        $snapshot = OpenApiSnapshot::fromConfig($api);
+        $existing = $snapshot->read();
+
+        if ($this->option('check') === true) {
+            if ($existing === null) {
+                $this->error(sprintf(
+                    'No OpenAPI snapshot found at [%s]. Run `php artisan api-dock:sync` first.',
+                    $snapshot->path(),
+                ));
+
+                return self::FAILURE;
+            }
+
+            if ($existing === [] || (! array_key_exists('openapi', $existing) && ! array_key_exists('paths', $existing))) {
+                $this->error(sprintf(
+                    'The OpenAPI snapshot at [%s] is empty or invalid. Run `php artisan api-dock:sync` first.',
+                    $snapshot->path(),
+                ));
+
+                return self::FAILURE;
+            }
+        }
+
+        $result = (new SpecDiffer)->diff($existing ?? [], $document);
 
         $this->renderResult($result);
 

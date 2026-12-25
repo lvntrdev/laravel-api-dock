@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
+import { selectedOperationTab } from '@/lib/appView'
 import { t } from '@/lib/i18n'
-import { isReference, resolvePointer } from '@/lib/schema'
+import { resolveTarget } from '@/lib/schema'
+import { toPascalIdentifier } from '@/lib/schemaTypeScript'
+import { vTooltip } from '@/lib/tooltip'
 import {
   initialServerVariables,
   operationServers,
   resolveServerPreview,
   withCurrentOrigin,
 } from '@/lib/tryIt'
+import { buildExampleTryItInputs } from '@/lib/tryItExample'
+import type { SpecDiffResult } from '@/types/diff'
 import type {
   MediaTypeObject,
   OpenApiDocument,
@@ -23,6 +28,7 @@ import AiPanel from './AiPanel.vue'
 import DiffView from './DiffView.vue'
 import MarkdownText from './MarkdownText.vue'
 import OperationTabs from './OperationTabs.vue'
+import SchemaShowcase from './SchemaShowcase.vue'
 import SchemaTree from './SchemaTree.vue'
 import TryItPanel from './TryItPanel.vue'
 
@@ -46,9 +52,17 @@ const props = defineProps<{
   entry: OperationEntry
   baseUrl: string
   csrfToken: string
+  liveDiff?: SpecDiffResult
+  activeApi?: string
 }>()
 
-const activeTab = ref<string>('responses')
+const emit = defineEmits<{
+  select: [operation: OperationEntry]
+}>()
+
+const activeTab = ref<string>(selectedOperationTab.value || 'responses')
+const tryItPanel = ref<InstanceType<typeof TryItPanel>>()
+const urlCopied = ref(false)
 const features = computed(() => props.entry.operation['x-api-dock-features'])
 const featureItems = computed<FeatureItem[]>(() => {
   const declared = features.value
@@ -108,17 +122,6 @@ const responses = computed(() =>
     return { status, response, schemas: responseSchemas(response) }
   }),
 )
-const hasAiMetadata = computed(() => {
-  const operation = props.entry.operation
-
-  return Boolean(
-    operation['x-ai-hint']
-      || operation['x-ai-pitfalls']?.length
-      || operation['x-ai-examples']?.length
-      || operation['x-ai-tool']
-      || operation['x-api-dock-changelog']?.length,
-  )
-})
 const tabs = computed<OperationTab[]>(() => [
   ...(parameters.value.length
     ? [{ id: 'parameters' as const, label: t('tabs.parameters'), icon: 'pi pi-sliders-h' }]
@@ -128,9 +131,7 @@ const tabs = computed<OperationTab[]>(() => [
     : []),
   { id: 'responses', label: t('tabs.responses'), icon: 'pi pi-server' },
   { id: 'try-it', label: t('tabs.tryIt'), icon: 'pi pi-play' },
-  ...(hasAiMetadata.value
-    ? [{ id: 'ai-prompt' as const, label: t('tabs.aiPrompt'), icon: 'pi pi-sparkles' }]
-    : []),
+  { id: 'ai-prompt', label: t('tabs.aiPrompt'), icon: 'pi pi-sparkles' },
   { id: 'spec-diff', label: t('tabs.specDiff'), icon: 'pi pi-code' },
 ])
 const resolvedServerUrl = computed(() => {
@@ -151,14 +152,21 @@ watch(tabs, (availableTabs) => {
   if (!availableTabs.some((tab) => tab.id === activeTab.value)) {
     activeTab.value = 'responses'
   }
-}, { flush: 'sync' })
+}, { immediate: true, flush: 'sync' })
+
+watch(selectedOperationTab, (requested) => {
+  const target = requested || 'responses'
+  if (target !== activeTab.value && tabs.value.some((tab) => tab.id === target)) {
+    activeTab.value = target
+  }
+})
+
+watch(activeTab, (tab) => {
+  selectedOperationTab.value = tab === 'responses' ? '' : tab
+})
 
 function resolveObject<T extends object>(value: T | ReferenceObject): T | undefined {
-  if (!isReference(value)) {
-    return value
-  }
-
-  return resolvePointer(props.document, value.$ref) as unknown as T | undefined
+  return resolveTarget<T>(props.document, value)
 }
 
 function mediaSchemas(content?: Record<string, MediaTypeObject>) {
@@ -166,11 +174,30 @@ function mediaSchemas(content?: Record<string, MediaTypeObject>) {
     .filter((entry): entry is [string, MediaTypeObject & { schema: NonNullable<MediaTypeObject['schema']> }] =>
       !!entry[1].schema,
     )
-    .map(([mediaType, media]) => ({ mediaType, schema: media.schema }))
+    .map(([mediaType, media]) => ({ mediaType, schema: media.schema, example: media.example }))
 }
 
 function responseSchemas(response?: ResponseObject) {
   return mediaSchemas(response?.content)
+}
+
+function operationTypeName(suffix: string): string {
+  const base = props.entry.operation.operationId || `${props.entry.method}_${props.entry.path}`
+  return toPascalIdentifier(`${base}_${suffix}`)
+}
+
+async function copyFullUrl(): Promise<void> {
+  await navigator.clipboard.writeText(`${resolvedServerUrl.value}${props.entry.path}`)
+  urlCopied.value = true
+  setTimeout(() => {
+    urlCopied.value = false
+  }, 1600)
+}
+
+function loadExampleInTryIt(example: { name: string; request?: unknown }): void {
+  const inputs = buildExampleTryItInputs(props.document, props.entry, example.request)
+  activeTab.value = 'try-it'
+  tryItPanel.value?.applyInputs(inputs)
 }
 </script>
 
@@ -189,6 +216,16 @@ function responseSchemas(response?: ResponseObject) {
         <code>
           <span>{{ resolvedServerUrl }}</span><strong>{{ entry.path }}</strong>
         </code>
+        <button
+          type="button"
+          class="code-copy-button operation-url__copy"
+          data-testid="copy-operation-url"
+          v-tooltip="urlCopied ? t('common.copied') : t('operation.copyUrl')"
+          :aria-label="urlCopied ? t('common.copied') : t('operation.copyUrl')"
+          @click="copyFullUrl"
+        >
+          <i :class="urlCopied ? 'pi pi-check' : 'pi pi-copy'" />
+        </button>
       </div>
 
       <div class="operation-description-card">
@@ -217,7 +254,7 @@ function responseSchemas(response?: ResponseObject) {
       <OperationTabs
         v-model="activeTab"
         :tabs="tabs"
-        :aria-label="t('operation.tabsLabel')"
+        :ariaLabel="t('operation.tabsLabel')"
       />
 
       <div class="operation-tab-panels">
@@ -272,13 +309,17 @@ function responseSchemas(response?: ResponseObject) {
           <MarkdownText :source="requestBody.description" class="section-description" />
 
           <div v-if="requestSchemas.length" class="media-stack">
-            <div v-for="item in requestSchemas" :key="item.mediaType" class="schema-card">
-              <div class="schema-card__bar">
-                <span>{{ t('operation.contentType') }}</span>
-                <code>{{ item.mediaType }}</code>
-              </div>
-              <SchemaTree :schema="item.schema" :document="document" :name="t('operation.body')" />
-            </div>
+            <SchemaShowcase
+              v-for="item in requestSchemas"
+              :key="item.mediaType"
+              :schema="item.schema"
+              :document="document"
+              :name="t('operation.body')"
+              :type-name="operationTypeName('Request')"
+              :bar-label="t('operation.contentType')"
+              :bar-code="item.mediaType"
+              :example="item.example"
+            />
           </div>
           <p v-else class="inline-empty">{{ t('operation.noRequestSchema') }}</p>
         </section>
@@ -305,21 +346,18 @@ function responseSchemas(response?: ResponseObject) {
                 <i class="response-card__chevron pi pi-chevron-right" aria-hidden="true" />
               </summary>
               <div class="response-card__body">
-                <div
+                <SchemaShowcase
                   v-for="schema in item.schemas"
                   :key="schema.mediaType"
-                  class="schema-card schema-card--nested"
-                >
-                  <div class="schema-card__bar">
-                    <span>{{ t('operation.contentType') }}</span>
-                    <code>{{ schema.mediaType }}</code>
-                  </div>
-                  <SchemaTree
-                    :schema="schema.schema"
-                    :document="document"
-                    :name="t('operation.response')"
-                  />
-                </div>
+                  :schema="schema.schema"
+                  :document="document"
+                  :name="t('operation.response')"
+                  :type-name="operationTypeName(`Response${item.status}`)"
+                  :bar-label="t('operation.contentType')"
+                  :bar-code="schema.mediaType"
+                  :example="schema.example"
+                  nested
+                />
                 <p v-if="item.schemas.length === 0" class="inline-empty">
                   {{ t('operation.noResponseSchema') }}
                 </p>
@@ -336,10 +374,12 @@ function responseSchemas(response?: ResponseObject) {
           aria-labelledby="operation-tab-try-it"
         >
           <TryItPanel
+            ref="tryItPanel"
             :document="document"
             :operation="entry"
             :base-url="baseUrl"
             :csrf-token="csrfToken"
+            :active-api="activeApi"
           />
         </section>
 
@@ -349,7 +389,11 @@ function responseSchemas(response?: ResponseObject) {
           role="tabpanel"
           aria-labelledby="operation-tab-ai-prompt"
         >
-          <AiPanel :document="document" :operation="entry" />
+          <AiPanel
+            :document="document"
+            :operation="entry"
+            @try-example="loadExampleInTryIt"
+          />
         </section>
 
         <section
@@ -358,7 +402,12 @@ function responseSchemas(response?: ResponseObject) {
           role="tabpanel"
           aria-labelledby="operation-tab-spec-diff"
         >
-          <DiffView :document="document" :operation="entry" />
+          <DiffView
+            :document="document"
+            :operation="entry"
+            :diff="liveDiff"
+            @select="emit('select', $event)"
+          />
         </section>
       </div>
     </div>

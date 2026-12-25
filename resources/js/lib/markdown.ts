@@ -29,10 +29,10 @@ const ALLOWED_TAGS = [
   'strong', 'summary', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
 ]
 
-// No `style`: an inline style is enough to cover the panel with a description's
-// own markup (`position: fixed; inset: 0`), so a spec author would be able to
-// place an overlay over whatever the reader is about to click.
-const ALLOWED_ATTR = ['align', 'alt', 'class', 'href', 'src', 'title']
+// No `style` or `class`: an inline style (`position: fixed; inset: 0`) or a
+// panel CSS class (such as `.body-modal`) is enough to cover the viewport with
+// a description's own markup over whatever the reader is about to click.
+const ALLOWED_ATTR = ['align', 'alt', 'href', 'src', 'title']
 
 export function renderMarkdown(source: string): string {
   const trimmed = source.trim()

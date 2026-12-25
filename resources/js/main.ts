@@ -49,6 +49,24 @@ if (mountElement) {
     ? lifetimeMinutes
     : DEFAULT_PROFILE_LIFETIME_MINUTES
 
+  let apis: Record<string, string> = {}
+  if (mountElement.dataset.apis) {
+    try {
+      const parsed: unknown = JSON.parse(mountElement.dataset.apis)
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        apis = Object.fromEntries(
+          Object.entries(parsed).filter(
+            (pair): pair is [string, string] =>
+              typeof pair[0] === 'string' && typeof pair[1] === 'string',
+          ),
+        )
+      }
+    } catch {
+      apis = {}
+    }
+  }
+  const defaultApi = mountElement.dataset.defaultApi || 'default'
+
   createApp(App, {
     specUrl,
     baseUrl,
@@ -56,5 +74,7 @@ if (mountElement) {
     version,
     profileStorage,
     profileLifetimeMinutes,
+    apis,
+    defaultApi,
   }).mount(mountElement)
 }

@@ -225,6 +225,28 @@ it('returns one from sync check for breaking changes and never writes', function
     expect(file_get_contents($path))->toBe($beforeCheck);
 });
 
+it('returns one from sync check for a const change that used to pass as cosmetic', function (): void {
+    // The generated fixture routes carry no `const` of their own, so the
+    // baseline pins one on a RESPONSE property: dropping it lets the server
+    // send values the client never had to handle. Before the keyword
+    // partition this fell through as `cosmetic` and `--check` exited 0.
+    $generated = (app(DocumentGenerator::class))();
+    $baseline = $generated;
+    $baseline['paths']['/fixture/{id}']['get']['responses']['200']['content']['application/json']['schema']['properties']['id']['const'] = 'v1';
+
+    $snapshot = OpenApiSnapshot::fromConfig();
+    $snapshot->write($baseline);
+    $path = config('api-dock.snapshot.path');
+    expect($path)->toBeString();
+    $beforeCheck = file_get_contents($path);
+
+    $this->artisan('api-dock:sync', ['--check' => true])
+        ->expectsOutputToContain('BREAKING')
+        ->assertExitCode(1);
+
+    expect(file_get_contents($path))->toBe($beforeCheck);
+});
+
 it('returns zero from sync check for non-breaking changes and never writes', function (): void {
     // Must match how the commands themselves build the document: through
     // DocumentGenerator, which applies the package's document-level metadata.
@@ -268,6 +290,82 @@ it('prints exactly the structured result from diff json without writing', functi
         ->and(trim(Artisan::output()))->toBe($expected);
 
     expect(file_get_contents($path))->toBe($beforeDiff);
+});
+
+it('exits with code 1 from sync --check when no snapshot file exists yet', function (): void {
+    $path = config('api-dock.snapshot.path');
+    expect(is_string($path) && ! is_file($path))->toBeTrue();
+
+    $this->artisan('api-dock:sync', ['--check' => true])
+        ->expectsOutputToContain('No OpenAPI snapshot found')
+        ->assertExitCode(1);
+});
+
+it('reports zero diff between a JSON-stored snapshot and a fresh document containing float 1.0 bounds and empty stdClass schemas', function (): void {
+    $fresh = apiDockDocument([
+        '/items' => [
+            'post' => [
+                'requestBody' => [
+                    'content' => [
+                        'application/json' => [
+                            'schema' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'qty' => ['type' => 'number', 'minimum' => 1.0],
+                                    'extra' => new stdClass,
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+                'responses' => [
+                    '200' => [
+                        'description' => 'OK',
+                        'content' => [
+                            'application/json' => [
+                                'schema' => [
+                                    'type' => 'object',
+                                    'properties' => [
+                                        'score' => ['type' => 'number', 'minimum' => 1.0],
+                                        'meta' => new stdClass,
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ]);
+
+    $snapshot = OpenApiSnapshot::fromConfig();
+    $snapshot->write($fresh);
+    $reloaded = $snapshot->read();
+    expect($reloaded)->toBeArray();
+
+    $result = (new SpecDiffer)->diff($reloaded, $fresh);
+    expect($result->changes)->toBe([])
+        ->and($result->hasBreaking())->toBeFalse();
+});
+
+it('exits with code 1 from sync --check on an empty {} snapshot and includes the snapshot path on corrupt JSON', function (): void {
+    $path = config('api-dock.snapshot.path');
+    assert(is_string($path));
+
+    if (! is_dir(dirname($path))) {
+        mkdir(dirname($path), 0777, true);
+    }
+
+    file_put_contents($path, "{}\n");
+
+    $this->artisan('api-dock:sync', ['--check' => true])
+        ->expectsOutputToContain('is empty or invalid')
+        ->assertExitCode(1);
+
+    file_put_contents($path, '{corrupt');
+
+    expect(static fn () => (new OpenApiSnapshot($path))->read())
+        ->toThrow(RuntimeException::class, $path);
 });
 
 /**

@@ -290,7 +290,7 @@ final class OutboundRequestGuard
         $hasExplicitPort = isset($parts['port']);
         $port = $hasExplicitPort ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80);
 
-        if ($port < 1 || $port > 65535) {
+        if (! self::isValidPort($port)) {
             self::deny('The target URL has an invalid port.');
         }
 
@@ -445,14 +445,26 @@ final class OutboundRequestGuard
             $options['sink'] = $sink;
         }
 
+        $filteredHeaders = self::filterRequestHeaders($headers);
+        $sendsBody = $body !== null && $body !== '' && $method !== 'GET' && $method !== 'HEAD';
+
+        if ($sendsBody) {
+            foreach ($filteredHeaders as $headerName => $headerValue) {
+                if (strcasecmp($headerName, 'Content-Type') === 0) {
+                    $contentType ??= $headerValue;
+                    unset($filteredHeaders[$headerName]);
+                }
+            }
+        }
+
         $request = $this->http
             ->connectTimeout(self::positiveIntConfig('api-dock.try_it.connect_timeout', 5))
             ->timeout(self::positiveIntConfig('api-dock.try_it.timeout', 10))
             ->withoutRedirecting()
-            ->withHeaders(self::filterRequestHeaders($headers))
+            ->withHeaders($filteredHeaders)
             ->withOptions($options);
 
-        if ($body !== null && $body !== '' && $method !== 'GET' && $method !== 'HEAD') {
+        if ($sendsBody) {
             $request = $request->withBody($body, $contentType ?? 'application/json');
         }
 
@@ -556,7 +568,22 @@ final class OutboundRequestGuard
                 continue;
             }
 
-            $filtered[(string) $name] = array_values($values);
+            $sanitised = [];
+
+            foreach ($values as $value) {
+                $rawValue = (string) $value;
+
+                if (! mb_check_encoding($rawValue, 'UTF-8')) {
+                    $converted = (string) @mb_convert_encoding($rawValue, 'UTF-8', 'ISO-8859-1');
+                    $rawValue = $converted !== '' && mb_check_encoding($converted, 'UTF-8')
+                        ? $converted
+                        : '[non-UTF-8 header value]';
+                }
+
+                $sanitised[] = $rawValue;
+            }
+
+            $filtered[(string) $name] = $sanitised;
         }
 
         return $filtered;
@@ -923,22 +950,15 @@ final class OutboundRequestGuard
 
         if (is_array($resolved)) {
             foreach ($resolved as $address) {
-                if (is_string($address)) {
-                    $addresses[] = $address;
-                }
+                $addresses[] = $address;
             }
         }
 
         if ($addresses === []) {
-            /** @var mixed $records */
             $records = @dns_get_record($host, DNS_A | DNS_AAAA);
 
             if (is_array($records)) {
                 foreach ($records as $record) {
-                    if (! is_array($record)) {
-                        continue;
-                    }
-
                     foreach (['ip', 'ipv6'] as $key) {
                         if (isset($record[$key]) && is_string($record[$key])) {
                             $addresses[] = $record[$key];
@@ -1129,6 +1149,16 @@ final class OutboundRequestGuard
         }
 
         return $configured;
+    }
+
+    /**
+     * parse_url() documents its port as 0-65535, but that bound is only PHPDoc
+     * in the static-analysis stubs. This is the SSRF guard: the range is enforced
+     * here at runtime, against a plain int, so it never rests on that contract.
+     */
+    private static function isValidPort(int $port): bool
+    {
+        return $port >= 1 && $port <= 65535;
     }
 
     private static function deny(string $message): never

@@ -10,9 +10,11 @@ use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Session;
 use Illuminate\Support\ServiceProvider;
 use Lvntr\ApiDock\ApiDockServiceProvider;
 use Lvntr\ApiDock\Http\Middleware\ApiDockAccess;
+use Lvntr\ApiDock\Tests\TestCase;
 
 /**
  * Re-run the provider's boot-time gate registration against the config in effect now.
@@ -321,4 +323,158 @@ it('leaves the routes unblocked, and working, when the session lock store cannot
     }
 
     $this->getJson('/api-dock/spec')->assertOk();
+});
+
+/** An obvious dummy: it must come back from no response body. */
+const API_DOCK_SETUP_CREDENTIAL = 'dummy-setup-token-5678';
+
+/**
+ * One fixed session across requests, so the profile endpoints see one store.
+ * Without the cookie every request starts a session of its own.
+ */
+function apiDockSetupProfileSession(TestCase $test): void
+{
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('a', 32)));
+    app()->forgetInstance('encrypter');
+
+    $test->withCredentials()->withUnencryptedCookie(Session::getName(), str_repeat('c', 40));
+}
+
+it('refuses a profile source it cannot store with a 422', function (mixed $source): void {
+    apiDockSetupProfileSession($this);
+
+    $response = $this->postJson('/api-dock/try-it/profiles', [
+        'credential' => API_DOCK_SETUP_CREDENTIAL,
+        'source' => $source,
+    ]);
+
+    $response->assertStatus(422)->assertJsonValidationErrors('source');
+
+    expect((string) $response->getContent())->not->toContain(API_DOCK_SETUP_CREDENTIAL);
+
+    $this->getJson('/api-dock/try-it/profiles')->assertOk()->assertJsonPath('profiles', []);
+})->with([
+    'longer than 255 characters' => [str_repeat('s', 256)],
+    'not a string' => [['GET /users']],
+]);
+
+it('answers a source-scoped save with the ids it replaced, and lists every profile source', function (): void {
+    apiDockSetupProfileSession($this);
+
+    $auto = [
+        'label' => 'Auto',
+        'base_url' => 'https://api.example.com',
+        'server_variables' => ['region' => 'eu'],
+        'source' => str_repeat('s', 255),
+    ];
+
+    $first = $this->postJson('/api-dock/try-it/profiles', [...$auto, 'credential' => API_DOCK_SETUP_CREDENTIAL]);
+
+    $first->assertCreated()
+        ->assertJsonPath('profile.source', $auto['source'])
+        ->assertJsonPath('replaced', []);
+
+    // Same label and target, no source: a manual profile the flow must never take.
+    $manual = $this->postJson('/api-dock/try-it/profiles', [
+        ...$auto,
+        'source' => null,
+        'credential' => API_DOCK_SETUP_CREDENTIAL,
+    ]);
+
+    $manual->assertCreated()
+        ->assertJsonPath('profile.source', '')
+        ->assertJsonPath('replaced', []);
+
+    $second = $this->postJson('/api-dock/try-it/profiles', [...$auto, 'credential' => API_DOCK_SETUP_CREDENTIAL.'-2']);
+
+    $second->assertCreated()->assertJsonPath('replaced', [$first->json('profile.id')]);
+
+    $index = $this->getJson('/api-dock/try-it/profiles');
+
+    $index->assertOk()
+        ->assertJsonPath('profiles.0.id', $manual->json('profile.id'))
+        ->assertJsonPath('profiles.0.source', '')
+        ->assertJsonPath('profiles.1.id', $second->json('profile.id'))
+        ->assertJsonPath('profiles.1.source', $auto['source'])
+        ->assertJsonCount(2, 'profiles');
+
+    // A JSON list even when empty, never an object.
+    expect((string) $first->getContent())->toContain('"replaced":[]');
+
+    foreach ([$first, $manual, $second, $index] as $response) {
+        expect((string) $response->getContent())->not->toContain(API_DOCK_SETUP_CREDENTIAL);
+    }
+});
+
+// Guards B3 (replacement keyed by source and real target, not by the visible label): the
+// report's scenario. A login against staging must not take the production profile that
+// carries the same "Token from /login" label.
+it('keeps a production profile when the same login runs against staging', function (): void {
+    apiDockSetupProfileSession($this);
+
+    $label = 'Token from /login';
+
+    $production = $this->postJson('/api-dock/try-it/profiles', [
+        'label' => $label,
+        'base_url' => 'https://prod.example.com/api',
+        'source' => 'post:/login',
+        'credential' => API_DOCK_SETUP_CREDENTIAL,
+    ]);
+    $production->assertCreated();
+
+    $staging = $this->postJson('/api-dock/try-it/profiles', [
+        'label' => $label,
+        'base_url' => 'https://staging.example.com/api',
+        'source' => 'post:/login',
+        'credential' => API_DOCK_SETUP_CREDENTIAL.'-2',
+    ]);
+
+    $staging->assertCreated()->assertJsonPath('replaced', []);
+
+    $ids = collect($this->getJson('/api-dock/try-it/profiles')->assertOk()->json('profiles'))->pluck('id')->all();
+
+    expect($ids)->toBe([$production->json('profile.id'), $staging->json('profile.id')]);
+});
+
+// Guards B3 (an automatic save never takes a profile without a source): a hand-made
+// profile with the same label and target survives the automatic save that follows it.
+it('leaves a manually created profile with the same label untouched', function (): void {
+    apiDockSetupProfileSession($this);
+
+    $shared = ['label' => 'Token from /login', 'base_url' => 'https://prod.example.com/api'];
+
+    $manual = $this->postJson('/api-dock/try-it/profiles', [...$shared, 'credential' => API_DOCK_SETUP_CREDENTIAL]);
+    $manual->assertCreated();
+
+    $this->postJson('/api-dock/try-it/profiles', [...$shared, 'source' => 'post:/login', 'credential' => API_DOCK_SETUP_CREDENTIAL.'-2'])
+        ->assertCreated()
+        ->assertJsonPath('replaced', []);
+
+    $this->postJson('/api-dock/try-it/profiles', [...$shared, 'source' => 'post:/login', 'credential' => API_DOCK_SETUP_CREDENTIAL.'-3'])
+        ->assertCreated()
+        ->assertJsonCount(1, 'replaced');
+
+    $ids = collect($this->getJson('/api-dock/try-it/profiles')->assertOk()->json('profiles'))->pluck('id')->all();
+
+    expect($ids)->toContain($manual->json('profile.id'))->toHaveCount(2);
+});
+
+it('namespaces the browser data-identity stamp by key_namespace across tenants sharing a user id', function (): void {
+    $tenant = 'tenant-alpha';
+    config()->set('api-dock.try_it.profile_persistence.key_namespace', static function () use (&$tenant): string {
+        return $tenant;
+    });
+
+    $user = new GenericUser(['id' => 1]);
+
+    $alphaHtml = $this->actingAs($user)->get('/api-dock')->assertOk()->getContent();
+    preg_match('/data-identity="([^"]*)"/', (string) $alphaHtml, $alphaMatch);
+
+    $tenant = 'tenant-beta';
+    $betaHtml = $this->actingAs($user)->get('/api-dock')->assertOk()->getContent();
+    preg_match('/data-identity="([^"]*)"/', (string) $betaHtml, $betaMatch);
+
+    expect($alphaMatch[1] ?? '')->not->toBe('')
+        ->and($betaMatch[1] ?? '')->not->toBe('')
+        ->and($alphaMatch[1])->not->toBe($betaMatch[1]);
 });

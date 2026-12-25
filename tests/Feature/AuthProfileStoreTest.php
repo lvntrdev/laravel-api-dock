@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Auth\GenericUser;
+use Illuminate\Cache\Repository;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as HttpFactory;
@@ -65,6 +66,7 @@ const API_DOCK_STORE_PROFILE_KEYS = [
     'scheme',
     'credential_header',
     'credential_hint',
+    'source',
 ];
 
 /**
@@ -1330,4 +1332,266 @@ it('surfaces a failed persistent write instead of reporting the profile as saved
 
     expect(fn () => $store->put(['credential' => API_DOCK_STORE_CREDENTIAL]))
         ->toThrow(RuntimeException::class);
+});
+
+/*
+|--------------------------------------------------------------------------
+| Source-scoped replace — one panel flow, one profile per target
+|--------------------------------------------------------------------------
+*/
+
+it('replaces a same-source profile for the same target in the write that adds the new one', function (): void {
+    $store = app(AuthProfileStore::class);
+
+    $old = $store->put([
+        'label' => 'Auto',
+        'base_url' => 'https://api.example.com',
+        'server_variables' => ['region' => 'eu', 'tier' => 'gold'],
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+        'source' => 'GET /users',
+    ]);
+
+    // Stale caller data must not survive into the answer.
+    $replaced = ['stale'];
+
+    // The same target as the store normalizes it: padded base_url and source,
+    // a padded variable value, the variables in another order.
+    $new = $store->put([
+        'label' => 'Auto',
+        'base_url' => '  https://api.example.com  ',
+        'server_variables' => ['tier' => 'gold', 'region' => ' eu '],
+        'credential' => API_DOCK_STORE_CREDENTIAL.'-new',
+        'source' => ' GET /users ',
+    ], $replaced);
+
+    expect($replaced)->toBe([$old['id']])
+        ->and($new['source'])->toBe('GET /users')
+        ->and($store->find($old['id']))->toBeNull()
+        ->and($store->revealCredentialForOutboundRequest($old['id']))->toBeNull()
+        ->and(array_column($store->all(), 'id'))->toBe([$new['id']])
+        ->and($store->revealCredentialForOutboundRequest($new['id']))->toBe(API_DOCK_STORE_CREDENTIAL.'-new');
+});
+
+it('keeps a same-source profile that points at another target', function (array $other): void {
+    $store = app(AuthProfileStore::class);
+
+    $target = [
+        'base_url' => 'https://api.example.com',
+        'server_variables' => ['region' => 'eu'],
+        'source' => 'GET /users',
+    ];
+
+    $kept = $store->put([...$target, 'credential' => API_DOCK_STORE_CREDENTIAL]);
+
+    $replaced = [];
+    $store->put([...$target, ...$other, 'credential' => API_DOCK_STORE_CREDENTIAL.'-new'], $replaced);
+
+    expect($replaced)->toBe([])
+        ->and($store->all())->toHaveCount(2)
+        ->and($store->revealCredentialForOutboundRequest($kept['id']))->toBe(API_DOCK_STORE_CREDENTIAL);
+})->with([
+    'another base_url' => [['base_url' => 'https://staging.example.com']],
+    'another server variable value' => [['server_variables' => ['region' => 'us']]],
+    'an extra server variable' => [['server_variables' => ['region' => 'eu', 'tier' => 'gold']]],
+    'no server variables' => [['server_variables' => []]],
+    'another source' => [['source' => 'POST /login']],
+]);
+
+it('never replaces a profile without a source, whatever its label and target', function (): void {
+    $store = app(AuthProfileStore::class);
+
+    // Written before `source` existed: no such key at all.
+    apiDockStoreSeedLegacyProfile('legacyid', ['label' => 'Auto']);
+
+    $manual = $store->put([
+        'label' => 'Auto',
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+    ]);
+
+    $replaced = ['stale'];
+    $auto = $store->put([
+        'label' => 'Auto',
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+        'source' => 'GET /users',
+    ], $replaced);
+
+    expect($replaced)->toBe([])
+        ->and($manual['source'])->toBe('')
+        ->and($store->find('legacyid')['source'] ?? null)->toBe('')
+        ->and(array_column($store->all(), 'id'))->toBe(['legacyid', $manual['id'], $auto['id']]);
+
+    // The next save from the same flow takes its own predecessor and nothing else.
+    $store->put([
+        'label' => 'Auto',
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+        'source' => 'GET /users',
+    ], $replaced);
+
+    expect($replaced)->toBe([$auto['id']])
+        ->and($store->find('legacyid'))->not->toBeNull()
+        ->and($store->find($manual['id']))->not->toBeNull();
+});
+
+it('replaces inside a full profile list without evicting any other profile', function (): void {
+    config()->set('api-dock.try_it.max_profiles', 3);
+
+    $store = app(AuthProfileStore::class);
+
+    $oldest = $store->put(['label' => 'Manual one', 'credential' => API_DOCK_STORE_CREDENTIAL]);
+    $auto = $store->put([
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+        'source' => 'GET /users',
+    ]);
+    $newest = $store->put(['label' => 'Manual two', 'credential' => API_DOCK_STORE_CREDENTIAL]);
+
+    $replaced = [];
+    $renewed = $store->put([
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL.'-new',
+        'source' => 'GET /users',
+    ], $replaced);
+
+    // Insert-then-cap-then-remove would have dropped the oldest manual profile.
+    expect($replaced)->toBe([$auto['id']])
+        ->and(array_column($store->all(), 'id'))->toBe([$oldest['id'], $newest['id'], $renewed['id']]);
+});
+
+it('keeps the profile it would replace when the new one is rejected before the write', function (): void {
+    $store = app(AuthProfileStore::class);
+
+    $old = $store->put([
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+        'source' => 'GET /users',
+    ]);
+
+    expect(fn () => $store->put([
+        'base_url' => 'https://api.example.com',
+        'scheme' => 'digest',
+        'credential' => API_DOCK_STORE_CREDENTIAL.'-new',
+        'source' => 'GET /users',
+    ]))->toThrow(InvalidArgumentException::class);
+
+    expect(array_column($store->all(), 'id'))->toBe([$old['id']])
+        ->and($store->revealCredentialForOutboundRequest($old['id']))->toBe(API_DOCK_STORE_CREDENTIAL);
+});
+
+it('keeps the profile it would replace when the persistent write fails', function (): void {
+    apiDockStorePersistenceOn();
+    $this->actingAs(new GenericUser(['id' => 7]));
+
+    $attributes = [
+        'base_url' => 'https://api.example.com',
+        'server_variables' => ['region' => 'eu'],
+        'source' => 'GET /users',
+    ];
+
+    $old = app(AuthProfileStore::class)->put([...$attributes, 'credential' => API_DOCK_STORE_CREDENTIAL]);
+    $before = apiDockStorePersistentEntry(7);
+
+    // The real repository over the real store with only put() failing: reads,
+    // the lock and any delete still reach the actual cache, so a replace that
+    // removed the old record apart from the failed write would show up below.
+    $failing = Mockery::mock(Repository::class, [cache()->getStore()])->makePartial();
+    $failing->shouldReceive('put')->once()->andReturn(false);
+    app()->instance(CacheRepository::class, $failing);
+
+    $replaced = ['stale'];
+
+    expect(function () use ($attributes, &$replaced): void {
+        app(AuthProfileStore::class)->put([...$attributes, 'credential' => API_DOCK_STORE_CREDENTIAL.'-new'], $replaced);
+    })->toThrow(RuntimeException::class, 'failed to write');
+
+    app()->instance(CacheRepository::class, cache()->store());
+    $store = app(AuthProfileStore::class);
+
+    expect($replaced)->toBe([])
+        ->and(apiDockStorePersistentEntry(7))->toBe($before)
+        ->and(array_column($store->all(), 'id'))->toBe([$old['id']])
+        ->and($store->revealCredentialForOutboundRequest($old['id']))->toBe(API_DOCK_STORE_CREDENTIAL);
+});
+
+/*
+|--------------------------------------------------------------------------
+| Report B4 regression — a refresh that fails must not lose the old profile
+|--------------------------------------------------------------------------
+*/
+
+// Guards B4 (atomic server-side replace): the report's scenario over HTTP in persistent
+// mode. The save answers 500, and the profile the login would have replaced stays listed.
+it('answers a failed persistent refresh with an error and still lists the previous profile', function (): void {
+    apiDockStorePersistenceOn();
+    $this->actingAs(new GenericUser(['id' => 7]));
+
+    $target = ['label' => 'Token from /login', 'base_url' => 'https://api.example.com', 'source' => 'post:/login'];
+
+    // Seeded through the store: the router keeps the controller (and the store it was
+    // built with) across requests, so the failing cache must be in place before the first
+    // request of this test.
+    $old = app(AuthProfileStore::class)->put([...$target, 'credential' => API_DOCK_STORE_CREDENTIAL]);
+
+    $failing = Mockery::mock(Repository::class, [cache()->getStore()])->makePartial();
+    $failing->shouldReceive('put')->andReturn(false);
+    app()->instance(CacheRepository::class, $failing);
+    app()->forgetInstance(AuthProfileStore::class);
+
+    $response = $this->postJson('/api-dock/try-it/profiles', [...$target, 'credential' => API_DOCK_STORE_CREDENTIAL.'-new']);
+
+    $response->assertStatus(500);
+    expect((string) $response->getContent())->not->toContain(API_DOCK_STORE_CREDENTIAL);
+
+    app()->instance(CacheRepository::class, cache()->store());
+    app()->forgetInstance(AuthProfileStore::class);
+    $store = app(AuthProfileStore::class);
+
+    expect(array_column($store->all(), 'id'))->toBe([$old['id']])
+        ->and($store->revealCredentialForOutboundRequest($old['id']))->toBe(API_DOCK_STORE_CREDENTIAL);
+});
+
+// Guards B4 (replace and cap inside one write): persistent mode at max_profiles. The
+// replacement takes only its own predecessor; no unrelated profile is evicted for it.
+it('never evicts an unrelated persistent profile when a replacement fills the list', function (): void {
+    apiDockStorePersistenceOn();
+    config()->set('api-dock.try_it.max_profiles', 3);
+    $this->actingAs(new GenericUser(['id' => 7]));
+
+    $store = app(AuthProfileStore::class);
+
+    $first = $store->put(['label' => 'Manual one', 'credential' => API_DOCK_STORE_CREDENTIAL]);
+    $auto = $store->put(['base_url' => 'https://api.example.com', 'credential' => API_DOCK_STORE_CREDENTIAL, 'source' => 'post:/login']);
+    $last = $store->put(['label' => 'Manual two', 'credential' => API_DOCK_STORE_CREDENTIAL]);
+
+    $replaced = [];
+    $renewed = $store->put([
+        'base_url' => 'https://api.example.com',
+        'credential' => API_DOCK_STORE_CREDENTIAL.'-new',
+        'source' => 'post:/login',
+    ], $replaced);
+
+    expect($replaced)->toBe([$auto['id']])
+        ->and(array_column(app(AuthProfileStore::class)->all(), 'id'))->toBe([$first['id'], $last['id'], $renewed['id']]);
+});
+
+it('treats base_url values differing only by a trailing slash as the same profile target', function (): void {
+    $store = app(AuthProfileStore::class);
+
+    $first = $store->put([
+        'base_url' => 'https://api.example.com/api/',
+        'credential' => API_DOCK_STORE_CREDENTIAL,
+        'source' => 'post:/login',
+    ]);
+
+    $replaced = [];
+    $second = $store->put([
+        'base_url' => 'https://api.example.com/api',
+        'credential' => API_DOCK_STORE_CREDENTIAL.'-2',
+        'source' => 'post:/login',
+    ], $replaced);
+
+    expect($replaced)->toBe([$first['id']])
+        ->and(array_column($store->all(), 'id'))->toBe([$second['id']]);
 });

@@ -62,6 +62,7 @@ export function storedResponse(operationKey: string): StoredTryItResponse | unde
 export function setStoredResponse(
   operationKey: string,
   response: StoredTryItResponse | undefined,
+  secretPathValues: readonly string[] = [],
 ): void {
   if (operationKey === '') {
     return
@@ -73,7 +74,7 @@ export function setStoredResponse(
   // below drops the one untouched longest.
   delete next[operationKey]
 
-  const stored = response === undefined ? undefined : redactResponse(response)
+  const stored = response === undefined ? undefined : redactResponse(response, secretPathValues)
 
   if (stored !== undefined && stored.body.length <= MAX_BODY_LENGTH) {
     next[operationKey] = stored
@@ -94,16 +95,87 @@ export function setStoredResponse(
  * time — the one the panel is holding is untouched, so the response on screen stays
  * the real one until the panel is remounted.
  */
-function redactResponse(response: StoredTryItResponse): StoredTryItResponse {
+function redactResponse(
+  response: StoredTryItResponse,
+  secretPathValues: readonly string[] = [],
+): StoredTryItResponse {
   return {
     ...response,
+    url: redactResponseUrl(response.url, secretPathValues),
     headers: Object.fromEntries(
-      Object.entries(response.headers).filter(([name]) => !isSecretHeader(name)),
+      Object.entries(response.headers)
+        .filter(([name]) => !isSecretHeader(name))
+        .map(([name, value]) => [name, redactResponseHeaderValue(name, value, secretPathValues)]),
     ),
     // A truncated body was cut mid-payload by the proxy: it may hold a complete token
     // in front of the cut and cannot be walked, so none of it is stored.
     body: response.truncated ? '' : redactTokens(response.body),
   }
+}
+
+const INLINE_JWT_SEGMENT = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+const SECRET_PATH_PREFIX_SEGMENT =
+  /(\/(?:reset-password|password-reset|verify|verification|token|tokens|secret|magic-link|invite)\/)([^/?#]+)/gi
+const EMBEDDED_HTTP_URL = /https?:\/\/[^\s<>",;]+/gi
+
+function redactResponseHeaderValue(
+  name: string,
+  value: string,
+  secretPathValues: readonly string[],
+): string {
+  if (!value) {
+    return ''
+  }
+
+  const lower = name.trim().toLowerCase()
+
+  if (lower === 'location' || lower === 'content-location') {
+    return redactResponseUrl(value.trim(), secretPathValues)
+  }
+
+  if (lower === 'link') {
+    return value.replace(/<([^>]+)>/g, (_full, target: string) => {
+      return `<${redactResponseUrl(target.trim(), secretPathValues)}>`
+    })
+  }
+
+  if (lower === 'refresh') {
+    return value.replace(/(url\s*=\s*)([^\s;]+)/gi, (_full, prefix: string, target: string) => {
+      const unquoted = target.replace(/^['"]|['"]$/g, '')
+      return `${prefix}${redactResponseUrl(unquoted, secretPathValues)}`
+    })
+  }
+
+  return value
+    .replace(EMBEDDED_HTTP_URL, (url) => redactResponseUrl(url, secretPathValues))
+    .replace(INLINE_JWT_SEGMENT, '***')
+}
+
+function redactResponseUrl(rawUrl: string, secretPathValues: readonly string[]): string {
+  if (!rawUrl) {
+    return ''
+  }
+
+  // Strip query string, fragment, and any accidental userinfo (`user:pass@`).
+  let sanitized = rawUrl.split('#')[0]?.split('?')[0] ?? ''
+  sanitized = sanitized.replace(/^(https?:\/\/)[^/@]+@/i, '$1')
+
+  for (const secret of secretPathValues) {
+    if (!secret) {
+      continue
+    }
+
+    for (const form of [encodeURIComponent(secret), secret]) {
+      if (form) {
+        sanitized = sanitized.split(form).join('***')
+      }
+    }
+  }
+
+  sanitized = sanitized.replace(INLINE_JWT_SEGMENT, '***')
+  sanitized = sanitized.replace(SECRET_PATH_PREFIX_SEGMENT, '$1***')
+
+  return sanitized
 }
 
 // Wide on purpose: the response headers are only kept for reading, and a header whose

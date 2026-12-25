@@ -84,7 +84,12 @@ final class AuthProfileController
             'scheme' => ['sometimes', 'nullable', 'string', 'max:16'],
             'credential' => ['required', 'string', 'max:4096'],
             'credential_header' => ['sometimes', 'nullable', 'string', 'max:64'],
+            'source' => ['sometimes', 'nullable', 'string', 'max:255'],
         ]);
+
+        // The ids of the caller's own profiles this save replaced (same `source`,
+        // same target) — set by the store only once its write has succeeded.
+        $replaced = [];
 
         try {
             $profile = $this->profiles->put([
@@ -94,7 +99,8 @@ final class AuthProfileController
                 'scheme' => self::stringOr($data['scheme'] ?? null, 'bearer'),
                 'credential' => self::stringOr($data['credential'] ?? null, ''),
                 'credential_header' => self::stringOr($data['credential_header'] ?? null, ''),
-            ]);
+                'source' => self::stringOr($data['source'] ?? null, ''),
+            ], $replaced);
         } catch (InvalidArgumentException $exception) {
             // The store's own messages name the scheme or the header, never the value.
             return self::error($exception->getMessage(), Response::HTTP_UNPROCESSABLE_ENTITY);
@@ -115,7 +121,7 @@ final class AuthProfileController
         }
 
         // Already masked by the store: `credential_hint`, never `credential`.
-        return new JsonResponse(['profile' => self::forJson($profile)], Response::HTTP_CREATED);
+        return new JsonResponse(['profile' => self::forJson($profile), 'replaced' => $replaced], Response::HTTP_CREATED);
     }
 
     public function destroy(string $profile): JsonResponse
@@ -151,7 +157,7 @@ final class AuthProfileController
      * field an object in every case, which is what the field means and what the
      * panel validates against.
      *
-     * @param  array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string}  $profile
+     * @param  array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string, source: string}  $profile
      * @return array<string, mixed>
      */
     private static function forJson(array $profile): array

@@ -6,6 +6,31 @@ namespace Lvntr\ApiDock\Export;
 
 use stdClass;
 
+/**
+ * @phpstan-type McpToolShape array{
+ *     name: string,
+ *     description: string,
+ *     inputSchema: array{
+ *         type: string,
+ *         properties: array<array-key, mixed>|stdClass,
+ *         required: list<string>
+ *     }
+ * }
+ * @phpstan-type McpToolBinding array{
+ *     tool: McpToolShape,
+ *     method: string,
+ *     path: string,
+ *     servers: list<mixed>,
+ *     pathParams: array<string, string>,
+ *     queryParams: array<string, string>,
+ *     headerParams: array<string, string>,
+ *     bodyMode: 'none'|'whole'|'spread',
+ *     bodyRequired: bool,
+ *     wholeBodyArg: ?string,
+ *     bodyParams: array<string, string>,
+ *     bodyContentType?: string
+ * }
+ */
 final readonly class McpToolExporter
 {
     /**
@@ -16,22 +41,37 @@ final readonly class McpToolExporter
 
     private const TOOL_NAME_MAX = 64;
 
+    /** @var list<string> */
+    private const READ_ONLY_METHODS = ['GET', 'HEAD'];
+
     /**
      * @param  array<array-key, mixed>  $document
-     * @return list<array{
-     *     name: string,
-     *     description: string,
-     *     inputSchema: array{
-     *         type: string,
-     *         properties: array<array-key, mixed>|stdClass,
-     *         required: list<string>
-     *     }
-     * }>
+     * @return list<McpToolShape>
      */
     public function export(array $document): array
     {
+        return array_map(
+            static fn (array $binding): array => $binding['tool'],
+            $this->exportBindings($document),
+        );
+    }
+
+    /**
+     * Exports every enabled MCP tool together with the reverse argument bindings
+     * needed to reconstruct an HTTP request on `tools/call`.
+     *
+     * Tool names are deduplicated across the full enabled surface BEFORE applying
+     * `$readOnly`, so a tool keeps the exact same name in `--read-only` mode as in
+     * `mcp-tools.json` and the panel's AI tab.
+     *
+     * @param  array<array-key, mixed>  $document
+     * @return list<McpToolBinding>
+     */
+    public function exportBindings(array $document, bool $readOnly = false): array
+    {
         $spec = new SpecReader($document);
-        $tools = [];
+        $documentServers = SpecReader::listValue($document['servers'] ?? null);
+        $bindings = [];
         $optIn = config('api-dock.ai.mcp_opt_in', false) === true;
 
         // An MCP client addresses a tool by name, so two tools sharing one is a
@@ -49,28 +89,63 @@ final readonly class McpToolExporter
                 continue;
             }
 
-            $tools[] = [
-                'name' => $this->uniqueToolName(
-                    $usedNames,
-                    $this->conformingToolName(
-                        $this->toolName(
-                            $operation,
-                            $aiTool,
-                            $operationData['method'],
-                            $operationData['path'],
-                        ),
+            // A tool argument is JSON and has no way to carry a file part: the
+            // endpoint would receive the file as a text field and reject it.
+            if ($this->takesFileUpload($spec, $operation)) {
+                continue;
+            }
+
+            $name = $this->uniqueToolName(
+                $usedNames,
+                $this->conformingToolName(
+                    $this->toolName(
+                        $operation,
+                        $aiTool,
+                        $operationData['method'],
+                        $operationData['path'],
                     ),
                 ),
-                'description' => $this->description($operation, $aiTool),
-                'inputSchema' => $this->inputSchema(
-                    $spec,
-                    $operationData['pathParameters'],
-                    $operation,
-                ),
+            );
+
+            $mappedInput = $this->mappedInputSchema(
+                $spec,
+                $operationData['pathParameters'],
+                $operation,
+            );
+
+            $operationServers = SpecReader::listValue($operation['servers'] ?? null);
+            $servers = $operationServers !== []
+                ? $operationServers
+                : ($operationData['pathServers'] !== [] ? $operationData['pathServers'] : $documentServers);
+
+            $bindings[] = [
+                'tool' => [
+                    'name' => $name,
+                    'description' => $this->description($operation, $aiTool),
+                    'inputSchema' => $mappedInput['inputSchema'],
+                ],
+                'method' => $operationData['method'],
+                'path' => $operationData['path'],
+                'servers' => $servers,
+                'pathParams' => $mappedInput['pathParams'],
+                'queryParams' => $mappedInput['queryParams'],
+                'headerParams' => $mappedInput['headerParams'],
+                'bodyMode' => $mappedInput['bodyMode'],
+                'bodyRequired' => $mappedInput['bodyRequired'],
+                'wholeBodyArg' => $mappedInput['wholeBodyArg'],
+                'bodyParams' => $mappedInput['bodyParams'],
+                'bodyContentType' => $mappedInput['bodyContentType'],
             ];
         }
 
-        return $tools;
+        if (! $readOnly) {
+            return $bindings;
+        }
+
+        return array_values(array_filter(
+            $bindings,
+            static fn (array $binding): bool => in_array(strtoupper($binding['method']), self::READ_ONLY_METHODS, true),
+        ));
     }
 
     /**
@@ -225,15 +300,29 @@ final readonly class McpToolExporter
      * @param  list<mixed>  $pathParameters
      * @param  array<array-key, mixed>  $operation
      * @return array{
-     *     type: string,
-     *     properties: array<array-key, mixed>|stdClass,
-     *     required: list<string>
+     *     inputSchema: array{
+     *         type: string,
+     *         properties: array<array-key, mixed>|stdClass,
+     *         required: list<string>
+     *     },
+     *     pathParams: array<string, string>,
+     *     queryParams: array<string, string>,
+     *     headerParams: array<string, string>,
+     *     bodyMode: 'none'|'whole'|'spread',
+     *     bodyRequired: bool,
+     *     wholeBodyArg: ?string,
+     *     bodyParams: array<string, string>,
+     *     bodyContentType: string
      * }
      */
-    private function inputSchema(SpecReader $spec, array $pathParameters, array $operation): array
+    private function mappedInputSchema(SpecReader $spec, array $pathParameters, array $operation): array
     {
         $properties = [];
         $required = [];
+        $pathParams = [];
+        $queryParams = [];
+        $headerParams = [];
+        $bodyParams = [];
         // OpenAPI 3.1 §4.8.9: an operation-level parameter OVERRIDES a path-item
         // one with the same (name, in) pair — it does not sit beside it. Merging
         // both would emit two properties for a single path segment.
@@ -266,6 +355,14 @@ final readonly class McpToolExporter
 
                 $exportedName = $this->insertProperty($properties, $name, $schema, $source);
 
+                if ($source === 'path') {
+                    $pathParams[$exportedName] = $name;
+                } elseif ($source === 'query') {
+                    $queryParams[$exportedName] = $name;
+                } else {
+                    $headerParams[$exportedName] = $name;
+                }
+
                 if ($source === 'path' || ($parameter['required'] ?? null) === true) {
                     $this->appendRequired($required, $exportedName);
                 }
@@ -273,35 +370,53 @@ final readonly class McpToolExporter
         }
 
         $requestBody = $spec->resolveObject($operation['requestBody'] ?? null);
-        $bodySchema = $this->requestBodySchema($requestBody);
+        [$bodyContentType, $bodySchema] = $this->requestBodyMedia($requestBody);
         $body = $this->composedObject($bodySchema);
+
+        $bodyRequired = ($requestBody['required'] ?? null) === true;
 
         // A body that is a string, an array, or an object without declared
         // properties has nothing to spread. Spreading was the only path, so such
         // a body used to vanish from the tool entirely and no agent could send it.
-        if ($bodySchema !== [] && $body['properties'] === []) {
+        // An optional body whose schema names required fields travels whole too:
+        // spreading would lift those names to the tool level and make an optional
+        // body mandatory. The inner `required` stays inside the `body` schema.
+        if ($bodySchema !== [] && ($body['properties'] === [] || (! $bodyRequired && $body['required'] !== []))) {
             $exportedName = $this->insertProperty($properties, 'body', $bodySchema, 'body');
 
-            if (($requestBody['required'] ?? null) === true) {
+            if ($bodyRequired) {
                 $this->appendRequired($required, $exportedName);
             }
 
             return [
-                'type' => 'object',
-                'properties' => SpecReader::jsonObject($properties),
-                'required' => $required,
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => SpecReader::jsonObject($properties),
+                    'required' => $required,
+                ],
+                'pathParams' => $pathParams,
+                'queryParams' => $queryParams,
+                'headerParams' => $headerParams,
+                'bodyMode' => 'whole',
+                'bodyRequired' => $bodyRequired,
+                'wholeBodyArg' => $exportedName,
+                'bodyParams' => [],
+                'bodyContentType' => $bodyContentType,
             ];
         }
 
         $bodyNames = [];
 
         foreach ($body['properties'] as $name => $schemaValue) {
-            $bodyNames[$name] = $this->insertProperty(
+            $originalName = (string) $name;
+            $exportedName = $this->insertProperty(
                 $properties,
-                (string) $name,
+                $originalName,
                 SpecReader::objectMap($schemaValue),
                 'body',
             );
+            $bodyNames[$originalName] = $exportedName;
+            $bodyParams[$exportedName] = $originalName;
         }
 
         foreach ($body['required'] as $requiredName) {
@@ -309,10 +424,63 @@ final readonly class McpToolExporter
         }
 
         return [
-            'type' => 'object',
-            'properties' => SpecReader::jsonObject($properties),
-            'required' => $required,
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => SpecReader::jsonObject($properties),
+                'required' => $required,
+            ],
+            'pathParams' => $pathParams,
+            'queryParams' => $queryParams,
+            'headerParams' => $headerParams,
+            'bodyMode' => $bodyParams !== [] ? 'spread' : 'none',
+            'bodyRequired' => $bodyRequired,
+            'wholeBodyArg' => null,
+            'bodyParams' => $bodyParams,
+            'bodyContentType' => $bodyContentType,
         ];
+    }
+
+    /** @param array<array-key, mixed> $operation */
+    private function takesFileUpload(SpecReader $spec, array $operation): bool
+    {
+        [$contentType, $schema] = $this->requestBodyMedia($spec->resolveObject($operation['requestBody'] ?? null));
+
+        return strtolower(trim(explode(';', $contentType, 2)[0])) === 'multipart/form-data'
+            && $this->containsFile($schema);
+    }
+
+    /**
+     * A `contentMediaType` alone describes raw binary (OpenAPI 3.1); next to a
+     * `contentEncoding` such as base64 the value is text and a tool can send it.
+     *
+     * @param  array<array-key, mixed>  $schema
+     */
+    private function containsFile(array $schema): bool
+    {
+        if (
+            ($schema['format'] ?? null) === 'binary'
+            || (isset($schema['contentMediaType']) && ! isset($schema['contentEncoding']))
+        ) {
+            return true;
+        }
+
+        $children = [
+            $schema['items'] ?? null,
+            ...array_values(SpecReader::objectMap($schema['properties'] ?? null)),
+            ...SpecReader::listValue($schema['allOf'] ?? null),
+            ...SpecReader::listValue($schema['anyOf'] ?? null),
+            ...SpecReader::listValue($schema['oneOf'] ?? null),
+        ];
+
+        foreach ($children as $child) {
+            $childSchema = SpecReader::objectMap($child);
+
+            if ($childSchema !== [] && $this->containsFile($childSchema)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -352,15 +520,63 @@ final readonly class McpToolExporter
     }
 
     /**
+     * Selects the best request-body media entry (`application/json` first, then
+     * `+json`, `application/x-www-form-urlencoded`, `multipart/form-data`, and
+     * any remaining schema-bearing media type).
+     *
      * @param  array<array-key, mixed>  $requestBody
-     * @return array<array-key, mixed>
+     * @return array{0: string, 1: array<array-key, mixed>}
      */
-    private function requestBodySchema(array $requestBody): array
+    private function requestBodyMedia(array $requestBody): array
     {
         $content = SpecReader::objectMap($requestBody['content'] ?? null);
-        $jsonContent = SpecReader::objectMap($content['application/json'] ?? null);
 
-        return SpecReader::objectMap($jsonContent['schema'] ?? null);
+        if ($content === []) {
+            return ['application/json', []];
+        }
+
+        $entries = [];
+
+        foreach ($content as $mediaType => $mediaValue) {
+            $rawType = trim((string) $mediaType);
+            $baseType = strtolower(trim(explode(';', $rawType, 2)[0]));
+            $media = SpecReader::objectMap($mediaValue);
+            $schema = SpecReader::objectMap($media['schema'] ?? null);
+
+            if ($rawType !== '' && $schema !== []) {
+                $entries[] = [
+                    'raw' => $rawType,
+                    'base' => $baseType,
+                    'schema' => $schema,
+                ];
+            }
+        }
+
+        foreach ($entries as $entry) {
+            if ($entry['base'] === 'application/json') {
+                return [$entry['raw'], $entry['schema']];
+            }
+        }
+
+        foreach ($entries as $entry) {
+            if (str_ends_with($entry['base'], '+json')) {
+                return [$entry['raw'], $entry['schema']];
+            }
+        }
+
+        foreach (['application/x-www-form-urlencoded', 'multipart/form-data'] as $preferred) {
+            foreach ($entries as $entry) {
+                if ($entry['base'] === $preferred) {
+                    return [$entry['raw'], $entry['schema']];
+                }
+            }
+        }
+
+        if ($entries !== []) {
+            return [$entries[0]['raw'], $entries[0]['schema']];
+        }
+
+        return ['application/json', []];
     }
 
     /**

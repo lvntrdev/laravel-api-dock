@@ -5,7 +5,7 @@ import JsonTree from '@/components/JsonTree.vue'
 import { t } from '@/lib/i18n'
 import { keepTabInside } from '@/lib/modalFocus'
 import { vTooltip } from '@/lib/tooltip'
-import { isReference, resolvePointer } from '@/lib/schema'
+import { isReference, resolvePointer, resolveSchema as resolveDocSchema, resolveTarget } from '@/lib/schema'
 import type {
   OpenApiDocument,
   OperationEntry,
@@ -20,6 +20,10 @@ const RENDER_LIMIT = 20_000
 const props = defineProps<{
   document: OpenApiDocument
   operation: OperationEntry
+}>()
+
+const emit = defineEmits<{
+  tryExample: [example: { name: string; request?: unknown; response?: unknown }]
 }>()
 
 const copied = ref<'prompt' | 'mcp' | 'llms' | ''>('')
@@ -247,32 +251,45 @@ function buildMcpTool(): Record<string, unknown> {
   const bodySchema = rawBodySchema ? resolveDeep(rawBodySchema) as SchemaObject : undefined
 
   // Mirrors McpToolExporter::inputSchema(): the body schema's own top-level properties
-  // are spread into the tool arguments (a collision is renamed with a `body_` prefix),
-  // and the body schema's `required` names become tool-level required names. A body
-  // schema carrying no properties travels whole under a single `body` argument.
+  // (including `allOf` branches) are spread into the tool arguments (a collision is
+  // renamed with a `body_` prefix), and the body schema's `required` names become
+  // tool-level required names. A body schema carrying no properties, or an optional
+  // body whose schema names required fields, travels whole under a single `body`
+  // argument (its inner `required` stays inside it; `body` is tool-level required only
+  // when the request body is).
   if (bodySchema) {
-    const bodyProperties = Object.entries(bodySchema.properties ?? {})
+    const composed = composedObject(bodySchema)
+    const bodyProperties = Object.entries(composed.properties)
+    const bodyRequired = body?.required === true
+    const travelsWhole = !bodyProperties.length || (!bodyRequired && composed.required.length > 0)
 
-    if (bodyProperties.length) {
+    if (!travelsWhole) {
       const exportedNames: Record<string, string> = {}
 
       for (const [property, candidate] of bodyProperties) {
         exportedNames[property] = insertProperty(properties, property, (candidate ?? {}) as SchemaObject, 'body')
       }
 
-      for (const requiredName of bodySchema.required ?? []) {
+      for (const requiredName of composed.required) {
         appendRequired(required, exportedNames[requiredName] ?? requiredName)
       }
     } else {
       const name = insertProperty(properties, 'body', bodySchema, 'body')
-      if (body?.required) {
+      if (bodyRequired) {
         appendRequired(required, name)
       }
     }
   }
 
+  const configuredName = typeof aiTool?.name === 'string' && aiTool.name.trim() !== ''
+    ? aiTool.name
+    : undefined
+  const operationId = typeof operation.operationId === 'string' && operation.operationId.trim() !== ''
+    ? operation.operationId
+    : undefined
+
   return {
-    name: aiTool?.name || operation.operationId || fallbackToolName(),
+    name: conformingToolName(configuredName ?? operationId ?? fallbackToolName()),
     description: toolDescription(),
     inputSchema: {
       type: 'object',
@@ -298,11 +315,12 @@ function buildLlmsSection(): string {
   }
 
   const features = operation['x-api-dock-features']
+  const auth = typeof features?.auth === 'string' ? features.auth.trim() : ''
   const scopes = features?.scopes ?? []
   lines.push(
     '',
-    features?.auth
-      ? `**${t('operation.auth')}:** ${t('ai.required')}${scopes.length ? ` (${t('ai.scopes').toLocaleLowerCase()}: ${scopes.join(', ')})` : ''}`
+    auth !== ''
+      ? `**${t('operation.auth')}:** ${t('ai.required')} (${auth})${scopes.length ? ` (${t('ai.scopes').toLocaleLowerCase()}: ${scopes.join(', ')})` : ''}`
       : `**${t('operation.auth')}:** ${t('ai.authenticationNotRequired').split(': ').at(-1)}`,
   )
 
@@ -397,10 +415,12 @@ function buildLlmsSection(): string {
 
 function toolDescription(): string {
   const operation = props.operation.operation
-  const base = operation['x-ai-tool']?.description
-    || [operation.summary, hint.value].filter(Boolean).join('\n\n')
-    || operation.description
-    || ''
+  const explicit = operation['x-ai-tool']?.description
+  const base = typeof explicit === 'string'
+    ? explicit
+    : ([operation.summary, hint.value].filter(Boolean).join('\n\n')
+      || operation.description
+      || '')
 
   if (!pitfalls.value.length) {
     return base
@@ -419,50 +439,153 @@ function fallbackToolName(): string {
   return `${props.operation.method}_${suffix || 'root'}`.toLowerCase()
 }
 
-function resolveParameter(candidate: OperationEntry['parameters'][number]): ParameterObject | undefined {
-  if (!isReference(candidate)) {
+const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
+const TOOL_NAME_MAX = 64
+
+/** Mirrors McpToolExporter::conformingToolName() byte-for-byte. */
+function conformingToolName(name: string): string {
+  if (TOOL_NAME_PATTERN.test(name)) {
+    return name
+  }
+
+  const candidate = name.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '')
+
+  if (candidate === '') {
+    return `tool_${sha1Prefix8(name)}`
+  }
+
+  if (candidate.length <= TOOL_NAME_MAX) {
     return candidate
   }
 
-  const resolved = resolvePointer(props.document, candidate.$ref)
-  return resolved && !isReference(resolved) ? (resolved as ParameterObject) : undefined
+  return `${candidate.slice(0, TOOL_NAME_MAX - 9)}_${sha1Prefix8(name)}`
+}
+
+/** Synchronous RFC 3174 SHA-1 first 8 hex chars so overlong/non-ASCII tool names match PHP `substr(sha1($name), 0, 8)`. */
+function sha1Prefix8(input: string): string {
+  const bytes = new TextEncoder().encode(input)
+  const bitLen = bytes.length * 8
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64
+  const buffer = new Uint8Array(paddedLen)
+  buffer.set(bytes)
+  buffer[bytes.length] = 0x80
+  const view = new DataView(buffer.buffer)
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false)
+
+  let h0 = 0x67452301
+  let h1 = 0xefcdab89
+  let h2 = 0x98badcfe
+  let h3 = 0x10325476
+  let h4 = 0xc3d2e1f0
+  const w = new Uint32Array(80)
+  const rotl = (value: number, shift: number): number => ((value << shift) | (value >>> (32 - shift))) >>> 0
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false)
+    }
+
+    for (let i = 16; i < 80; i++) {
+      w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+    }
+
+    let a = h0
+    let b = h1
+    let c = h2
+    let d = h3
+    let e = h4
+
+    for (let i = 0; i < 80; i++) {
+      const f = i < 20
+        ? ((b & c) | (~b & d))
+        : i < 40
+          ? (b ^ c ^ d)
+          : i < 60
+            ? ((b & c) | (b & d) | (c & d))
+            : (b ^ c ^ d)
+      const k = i < 20 ? 0x5a827999 : i < 40 ? 0x6ed9eba1 : i < 60 ? 0x8f1bbcdc : 0xca62c1d6
+      const temp = (rotl(a, 5) + f + e + k + w[i]) >>> 0
+      e = d
+      d = c
+      c = rotl(b, 30)
+      b = a
+      a = temp
+    }
+
+    h0 = (h0 + a) >>> 0
+    h1 = (h1 + b) >>> 0
+    h2 = (h2 + c) >>> 0
+    h3 = (h3 + d) >>> 0
+    h4 = (h4 + e) >>> 0
+  }
+
+  return h0.toString(16).padStart(8, '0')
+}
+
+/** Mirrors McpToolExporter::composedObject(): folds every `allOf` branch's properties and required list. */
+function composedObject(schema: SchemaObject): { properties: Record<string, SchemaObject>, required: string[] } {
+  const properties: Record<string, SchemaObject> = {}
+  const required: string[] = []
+
+  for (const [name, prop] of Object.entries(schema.properties ?? {})) {
+    if (typeof prop === 'object' && prop !== null && !isReference(prop)) {
+      properties[name] = prop
+    }
+  }
+
+  for (const name of schema.required ?? []) {
+    if (typeof name === 'string') {
+      appendRequired(required, name)
+    }
+  }
+
+  for (const branch of Array.isArray(schema.allOf) ? schema.allOf : []) {
+    if (typeof branch !== 'object' || branch === null || isReference(branch)) {
+      continue
+    }
+
+    const folded = composedObject(branch)
+
+    for (const [name, branchProp] of Object.entries(folded.properties)) {
+      if (!Object.hasOwn(properties, name)) {
+        properties[name] = branchProp
+      }
+    }
+
+    for (const name of folded.required) {
+      appendRequired(required, name)
+    }
+  }
+
+  return { properties, required }
+}
+
+function resolveParameter(candidate: OperationEntry['parameters'][number]): ParameterObject | undefined {
+  const resolved: unknown = resolveTarget(props.document, candidate)
+  return isParameterObject(resolved) ? resolved : undefined
+}
+
+function isParameterObject(value: unknown): value is ParameterObject {
+  return typeof value === 'object'
+    && value !== null
+    && !isReference(value)
+    && typeof (value as Partial<ParameterObject>).name === 'string'
+    && typeof (value as Partial<ParameterObject>).in === 'string'
 }
 
 function resolveRequestBody(): RequestBodyObject | undefined {
-  const candidate = props.operation.operation.requestBody
-
-  if (!candidate) {
-    return undefined
-  }
-  if (!isReference(candidate)) {
-    return candidate
-  }
-
-  const resolved = resolvePointer(props.document, candidate.$ref)
-  return resolved && !isReference(resolved) ? (resolved as RequestBodyObject) : undefined
+  return resolveTarget<RequestBodyObject>(props.document, props.operation.operation.requestBody)
 }
 
 function resolveResponse(
   candidate: ResponseObject | { $ref: string },
 ): ResponseObject | undefined {
-  if (!isReference(candidate)) {
-    return candidate
-  }
-
-  const resolved = resolvePointer(props.document, candidate.$ref)
-  return resolved && !isReference(resolved) ? (resolved as ResponseObject) : undefined
+  return resolveTarget<ResponseObject>(props.document, candidate)
 }
 
 function resolveSchema(candidate?: SchemaObject | { $ref: string }): SchemaObject | undefined {
-  if (!candidate) {
-    return undefined
-  }
-  if (!isReference(candidate)) {
-    return candidate
-  }
-
-  const resolved = resolvePointer(props.document, candidate.$ref)
-  return resolved && !isReference(resolved) ? resolved : undefined
+  return resolveDocSchema(candidate, props.document)
 }
 
 /**
@@ -621,6 +744,16 @@ function prettyJson(value: unknown): string {
           <i class="pi pi-chevron-right" />
           <span>{{ example.name }}</span>
           <span class="ai-example__actions">
+            <button
+              type="button"
+              class="code-copy-button"
+              v-tooltip="t('ai.tryExample')"
+              :aria-label="t('ai.tryExample')"
+              data-testid="try-ai-example"
+              @click.stop.prevent="emit('tryExample', example)"
+            >
+              <i class="pi pi-play" />
+            </button>
             <button
               type="button"
               class="code-copy-button"

@@ -1,4 +1,4 @@
-import { isReference, resolvePointer } from '@/lib/schema'
+import { isReference, resolvePointer, resolveSchema } from '@/lib/schema'
 import type {
   OpenApiDocument,
   OperationEntry,
@@ -19,16 +19,6 @@ export interface TryItProfile {
   credential_hint: string
 }
 
-export interface CurlState {
-  method: string
-  baseUrl: string
-  path: string
-  query: Readonly<Record<string, string>>
-  headers: Readonly<Record<string, string>>
-  body?: unknown
-  profile?: TryItProfile
-}
-
 export function operationParameters(
   document: OpenApiDocument,
   entry: OperationEntry,
@@ -43,10 +33,10 @@ export function operationParameters(
     }
 
     const typed = parameter as ParameterObject
-    const schema = typed.schema && !isReference(typed.schema) ? typed.schema : undefined
+    const schema = resolveSchema(typed.schema, document)
     const initial = typed.example ?? schema?.example ?? schema?.default
 
-    return [{ ...typed, value: initial === undefined ? '' : String(initial) }]
+    return [{ ...typed, ...(schema ? { schema } : {}), value: initial === undefined ? '' : String(initial) }]
   })
 }
 
@@ -186,73 +176,13 @@ export function substitutePathParameters(
 
 export function parameterRecord(
   parameters: readonly EditableParameter[],
-  location: 'query' | 'header',
+  location: 'path' | 'query' | 'header',
 ): Record<string, string> {
   return Object.fromEntries(
     parameters
       .filter((parameter) => parameter.in === location && parameter.value !== '')
       .map((parameter) => [parameter.name, parameter.value]),
   )
-}
-
-export function buildCurlSample(state: CurlState): string {
-  const url = appendQuery(joinUrl(state.baseUrl, state.path), state.query)
-  const headers = { ...state.headers }
-
-  if (state.profile) {
-    const headerName =
-      state.profile.scheme === 'header'
-        ? state.profile.credential_header || 'Authorization'
-        : 'Authorization'
-    const prefix = state.profile.scheme === 'bearer'
-      ? 'Bearer '
-      : state.profile.scheme === 'basic'
-        ? 'Basic '
-        : ''
-    headers[headerName] = `${prefix}${state.profile.credential_hint}`
-  }
-
-  if (state.body !== undefined && !hasHeader(headers, 'content-type')) {
-    headers['Content-Type'] = 'application/json'
-  }
-
-  const parts = [`curl --request ${state.method.toUpperCase()}`, shellQuote(url)]
-
-  for (const [name, value] of Object.entries(headers)) {
-    parts.push(`--header ${shellQuote(`${name}: ${value}`)}`)
-  }
-
-  if (state.body !== undefined) {
-    parts.push(`--data-raw ${shellQuote(JSON.stringify(state.body) ?? 'null')}`)
-  }
-
-  return parts.join(' \\\n  ')
-}
-
-function joinUrl(baseUrl: string, path: string): string {
-  if (baseUrl === '') {
-    return path
-  }
-
-  return `${baseUrl.replace(/\/$/, '')}/${path.replace(/^\//, '')}`
-}
-
-function appendQuery(url: string, query: Readonly<Record<string, string>>): string {
-  const search = new URLSearchParams(query).toString()
-
-  if (search === '') {
-    return url
-  }
-
-  return `${url}${url.includes('?') ? '&' : '?'}${search}`
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'"'"'`)}'`
-}
-
-function hasHeader(headers: Readonly<Record<string, string>>, name: string): boolean {
-  return Object.keys(headers).some((header) => header.toLowerCase() === name)
 }
 
 function encodeRfc3986(value: string): string {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 import { formatDuration, locale, t } from '@/lib/i18n'
 import { collectOperations } from '@/lib/operations'
@@ -42,12 +42,45 @@ const props = defineProps<{
   // Session-scoped unless told otherwise, matching the package default.
   profileStorage?: ProfileStorageMode
   profileLifetimeMinutes?: number
+  activeApi?: string
 }>()
+
+const mcpCopied = ref(false)
+const mcpConfigJson = computed(() => {
+  const args = ['artisan', 'api-dock:mcp-serve', '--read-only']
+  if (props.activeApi) {
+    args.push(`--api=${props.activeApi}`)
+  }
+
+  return JSON.stringify(
+    {
+      mcpServers: {
+        'api-dock': {
+          command: 'php',
+          args,
+        },
+      },
+    },
+    null,
+    2,
+  )
+})
+
+async function copyMcpConfig(): Promise<void> {
+  await navigator.clipboard.writeText(mcpConfigJson.value)
+  mcpCopied.value = true
+  setTimeout(() => {
+    mcpCopied.value = false
+  }, 1600)
+}
 
 const ARTISAN_COMMANDS = [
   { command: 'php artisan api-dock:sync', key: 'settings.commandSync' },
   { command: 'php artisan api-dock:diff', key: 'settings.commandDiff' },
+  { command: 'php artisan api-dock:audit', key: 'settings.commandAudit' },
   { command: 'php artisan api-dock:export --llms --mcp --openapi', key: 'settings.commandExport' },
+  { command: 'php artisan api-dock:mcp-serve --read-only', key: 'settings.commandMcpServe' },
+  { command: 'php artisan api-dock:cache', key: 'settings.commandCache' },
   { command: 'php artisan api-dock:agent-guide', key: 'settings.commandAgentGuide' },
 ] as const
 
@@ -367,6 +400,23 @@ function selectProfile(id: string): void {
         <li>{{ t('settings.usageStep3') }}</li>
         <li>{{ t('settings.usageStep4') }}</li>
       </ol>
+    </section>
+
+    <section class="settings-section">
+      <div class="settings-section__heading-row">
+        <h2>{{ t('settings.mcpConfigTitle') }}</h2>
+        <button
+          type="button"
+          class="button button--quiet"
+          data-testid="copy-mcp-config"
+          @click="copyMcpConfig"
+        >
+          <i class="pi" :class="mcpCopied ? 'pi-check' : 'pi-copy'" aria-hidden="true" />
+          <span>{{ mcpCopied ? t('settings.mcpConfigCopied') : t('settings.copyMcpConfig') }}</span>
+        </button>
+      </div>
+      <p class="settings-section__hint">{{ t('settings.mcpConfigIntro') }}</p>
+      <pre class="settings-mcp-code" data-testid="mcp-config-snippet">{{ mcpConfigJson }}</pre>
     </section>
 
     <section class="settings-section">

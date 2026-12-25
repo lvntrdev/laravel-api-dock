@@ -75,6 +75,9 @@ final class AiMetadataOperationExtension extends OperationExtension
         }
     }
 
+    /**
+     * @return ReflectionClass<object>|null
+     */
     private function reflectionClass(RouteInfo $routeInfo): ?ReflectionClass
     {
         try {
@@ -126,7 +129,7 @@ final class AiMetadataOperationExtension extends OperationExtension
         }
 
         try {
-            return array_values(array_map(
+            return array_map(
                 static function (ReflectionAttribute $attribute): array {
                     /** @var AiExample $example */
                     $example = $attribute->newInstance();
@@ -138,7 +141,7 @@ final class AiMetadataOperationExtension extends OperationExtension
                     ];
                 },
                 $reflector->getAttributes(AiExample::class, ReflectionAttribute::IS_INSTANCEOF),
-            ));
+            );
         } catch (Throwable) {
             return [];
         }
@@ -155,7 +158,7 @@ final class AiMetadataOperationExtension extends OperationExtension
         }
 
         try {
-            return array_values(array_map(
+            return array_map(
                 static function (ReflectionAttribute $attribute): array {
                     /** @var AiPitfall $pitfall */
                     $pitfall = $attribute->newInstance();
@@ -166,7 +169,7 @@ final class AiMetadataOperationExtension extends OperationExtension
                     ];
                 },
                 $reflector->getAttributes(AiPitfall::class, ReflectionAttribute::IS_INSTANCEOF),
-            ));
+            );
         } catch (Throwable) {
             return [];
         }
@@ -191,10 +194,10 @@ final class AiMetadataOperationExtension extends OperationExtension
                     ?: $left['position'] <=> $right['position'],
             );
 
-            return array_values(array_map(
+            return array_map(
                 static fn (array $item): array => $item['value'],
                 $indexed,
-            ));
+            );
         } catch (Throwable) {
             return [];
         }
@@ -211,7 +214,7 @@ final class AiMetadataOperationExtension extends OperationExtension
         }
 
         try {
-            return array_values(array_map(
+            return array_map(
                 static function (ReflectionAttribute $attribute): array {
                     /** @var AiChangelog $entry */
                     $entry = $attribute->newInstance();
@@ -223,7 +226,7 @@ final class AiMetadataOperationExtension extends OperationExtension
                     ];
                 },
                 $reflector->getAttributes(AiChangelog::class, ReflectionAttribute::IS_INSTANCEOF),
-            ));
+            );
         } catch (Throwable) {
             return [];
         }
@@ -262,10 +265,10 @@ final class AiMetadataOperationExtension extends OperationExtension
                 return $left['position'] <=> $right['position'];
             });
 
-            return array_values(array_map(
+            return array_map(
                 static fn (array $item): array => $item['value'],
                 $indexed,
-            ));
+            );
         } catch (Throwable) {
             return [];
         }

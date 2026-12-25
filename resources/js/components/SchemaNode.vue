@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
+import { openModels } from '@/lib/appView'
 import { t } from '@/lib/i18n'
 import {
   isReference,
-  mergeAllOf,
   printableValue,
-  resolvePointer,
+  resolveSchema,
   schemaAllowsNull,
   schemaType,
 } from '@/lib/schema'
@@ -28,6 +28,11 @@ const props = defineProps<{
 const referencePointer = computed(() =>
   isReference(props.schema) ? props.schema.$ref : undefined,
 )
+const referencedModelName = computed(() =>
+  referencePointer.value?.startsWith('#/components/schemas/')
+    ? (referencePointer.value.split('/').at(-1) ?? '')
+    : '',
+)
 const isCircular = computed(
   () => !!referencePointer.value && props.visited.includes(referencePointer.value),
 )
@@ -37,15 +42,7 @@ const resolvedSchema = computed<SchemaObject | undefined>(() => {
     return undefined
   }
 
-  const candidate = referencePointer.value
-    ? resolvePointer(props.document, referencePointer.value)
-    : props.schema
-
-  if (!candidate || isReference(candidate)) {
-    return undefined
-  }
-
-  return mergeAllOf(candidate, props.document, new Set(props.visited))
+  return resolveSchema(props.schema, props.document, new Set(props.visited))
 })
 const nextVisited = computed(() =>
   referencePointer.value ? [...props.visited, referencePointer.value] : props.visited,
@@ -101,7 +98,17 @@ const nullable = computed(() =>
         <span v-if="resolvedSchema.format" class="schema-node__format">
           {{ resolvedSchema.format }}
         </span>
-        <span v-if="referencePointer" class="schema-node__ref" :title="referencePointer">
+        <button
+          v-if="referencedModelName"
+          type="button"
+          class="schema-node__ref schema-node__ref--link"
+          :title="referencePointer"
+          data-testid="jump-to-model"
+          @click.stop="openModels(referencedModelName)"
+        >
+          {{ referencedModelName }}
+        </button>
+        <span v-else-if="referencePointer" class="schema-node__ref" :title="referencePointer">
           {{ referencePointer.split('/').at(-1) }}
         </span>
       </template>

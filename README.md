@@ -17,15 +17,28 @@ Install it, visit `/api-dock`, and the API you already have is browsable.
   your own application's host only until you widen the allowlist. Session scoping (logout deletes stored
   credentials) can be traded for cross-session persistence via `try_it.profile_persistence.enabled` — see
   [Configuration reference](#configuration-reference).
+- **Validation, form and code samples** — the request body is checked against its schema before it is sent
+  and the response after it arrives. Validation never blocks a send: issues are listed by path. It covers
+  `type`, `nullable`, `enum`, `const`, `required`, `properties`, `additionalProperties`, `items`, `oneOf`,
+  `anyOf`, string length, `pattern` and a few light `format` checks (`date`, `date-time`, `email`, `uuid`,
+  `uri`), numeric bounds and `multipleOf`, and array size and uniqueness. Any other keyword passes. A Form/JSON
+  toggle fills the body from a schema form, and multipart operations take file parts in the Form view. Sample
+  tabs show the request as cURL, Laravel Http, Guzzle and Fetch. `AiExample` and `Pest` tabs turn the last sent
+  request and its response into a controller `#[AiExample(...)]` attribute or a Pest test draft: profile
+  credentials become placeholders, header values outside a short allowlist and credential-named body fields are
+  stripped, response tokens are masked, and Pest asserts only response keys. Detection is by name/schema, so
+  review the draft before committing it.
 - **An AI prompt tab** — one copy button hands a model the whole operation as context, plus the MCP tool
-  definition and the `llms.txt` section for that endpoint on their own.
-- **A spec diff tab** — paste the output of `php artisan api-dock:diff --json` and read what changed between
-  two versions of the contract, marked breaking, additive or cosmetic.
+  definition and the `llms.txt` section for that endpoint on their own, and every `#[AiExample]` scenario can
+  be loaded into the Try-It playground in one click.
+- **Live and pasted spec diffs** — when a snapshot exists at `snapshot.path`, the panel automatically compares
+  the live specification against it, marks changed operations in the sidebar, opens a contract-wide diff page,
+  and filters each operation's **Spec diff** tab to that endpoint (while still accepting pasted
+  `php artisan api-dock:diff --json` output).
 - **Six PHP attributes** — hints, pitfalls, examples, changelog entries, MCP tool control and feature facts
   (auth, scopes, rate limit, deprecation, stability), authored next to the controller and emitted into the
   OpenAPI document as vendor extensions.
-- **Artisan exports** — `llms.txt` and `mcp-tools.json` for agent tooling, plus OpenAPI snapshots and diffs
-  you can run in CI.
+- **Artisan exports, live MCP server, contract audit, Pest/PHPUnit contract assertions, multi-API switcher and spec caching** — `llms.txt`, `mcp-tools.json`, and `api-types.d.ts` exports, a live STDIO MCP server (`api-dock:mcp-serve`) with MCP `resources` and local `--act-as` impersonation, contract and `#[AiExample]` drift auditing (`api-dock:audit`), live `$response->assertMatchesApiDockContract()` test assertions, multi-API (`Scramble::registerApi(...)`) switching, `⌘K` command palette, cURL import, OpenAPI snapshots and diffs for CI, and `optimize`-integrated spec caching (`api-dock:cache`).
 
 ## Requirements
 
@@ -72,7 +85,8 @@ With the default `route_prefix`, the package registers these routes:
 | Method | Route | Name | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/api-dock` | `api-dock.docs` | Documentation SPA |
-| `GET` | `/api-dock/spec` | `api-dock.spec` | Generated OpenAPI JSON |
+| `GET` | `/api-dock/spec` | `api-dock.spec` | Generated (or cached) OpenAPI JSON |
+| `GET` | `/api-dock/diff` | `api-dock.diff` | Live diff against `snapshot.path` |
 | `POST` | `/api-dock/try-it` | `api-dock.try-it` | Proxied outbound request |
 | `GET` | `/api-dock/try-it/profiles` | `api-dock.try-it.profiles.index` | List masked session profiles |
 | `POST` | `/api-dock/try-it/profiles` | `api-dock.try-it.profiles.store` | Store a session credential |
@@ -142,15 +156,17 @@ These are all keys shipped by `config/api-dock.php`.
 | --- | --- | --- |
 | `enabled` | `true` | Enables the API Dock HTTP surface. When false, API Dock routes return 404. |
 | `route_prefix` | `'api-dock'` | Prefix applied to every package route. |
-| `scramble_api` | `'default'` | Scramble API this package documents. `default` is the one a bare `Scramble::configure()` sets up; name a registered API to document that one instead. |
+| `scramble_api` | `'default'` | Scramble API this package documents by default. `default` is the one a bare `Scramble::configure()` sets up; name a registered API to document that one instead. |
+| `apis` | `[]` | Optional map (`['default' => 'API v1', 'v2' => 'API v2']`) or list (`['default', 'v2']`) of Scramble APIs exposed in the sidebar switcher and warmed together by `api-dock:cache`. Empty exposes only `scramble_api` with no switcher. |
 | `middleware` | `['web']` | Host middleware applied before API Dock's access check. Use this to restrict the documentation and proxy surface. |
 | `gate.enabled` | `false` | When true, every API Dock route — panel, spec, try-it proxy and profile endpoints — also requires the `viewApiDock` Gate ability. A denied request gets 404, not 403. Fails closed: without your own `Gate::define('viewApiDock', ...)` a deny-all default applies and nobody gets in. A guest is denied unless the ability accepts a nullable user; a `Gate::before` returning true still wins. |
 | `ui.locale` | `null` | Locale of the documentation UI. Null uses the application locale. |
 | `ui.theme` | `'light'` | Theme applied before the reader's stored preference. |
 | `ai.export_path` | `storage_path('api-dock')` | Default directory for generated AI and OpenAPI export files. |
 | `ai.include_examples` | `true` | Includes `x-ai-examples` sections in `llms.txt`. It does not remove examples from the OpenAPI document. |
-| `ai.mcp_opt_in` | `false` | When false, all operations except those with `AiTool(enabled: false)` become MCP tools. When true, only operations with `AiTool(enabled: true)` are exported. |
-| `snapshot.path` | `storage_path('api-dock/openapi.json')` | Stored OpenAPI snapshot read by `sync` and `diff`. |
+| `ai.mcp_opt_in` | `false` | When false, all operations become MCP tools except those with `AiTool(enabled: false)` and those whose `multipart/form-data` body has a file field. When true, only operations with `AiTool(enabled: true)` are exported. |
+| `snapshot.path` | `storage_path('api-dock/openapi.json')` | Stored OpenAPI snapshot read by `sync`, `diff`, and `/api-dock/diff`. |
+| `cache.path` | `base_path('bootstrap/cache/api-dock.json')` | Cached OpenAPI JSON served by `/api-dock/spec` and `/api-dock/diff` after running `api-dock:cache` or `optimize`. Console commands always inspect live code. |
 | `try_it.enabled` | `true` | Enables outbound try-it requests and credential-profile endpoints. On by default, and bounded by `try_it.allowed_hosts`, which ships empty: only this application's own host is reachable until you widen it. |
 | `try_it.allowed_hosts` | `[]` | Host allowlist. Empty denies all hosts. A bare entry is exact; a leading-dot entry matches subdomains. |
 | `try_it.self_hosts` | `[]` | Additional domains served by this application. Each entry and its subdomains bypass the foreign-host safety gates; the host from `APP_URL` is already included. |
@@ -364,10 +380,11 @@ markers is touched.
 
 ```text
 api-dock:sync
-    --check  Exit with code 1 on breaking changes and do not write the snapshot
+    --check  Exit with code 1 when the snapshot is missing/empty or breaking changes exist, without writing
+    --api=   Scramble API name to inspect (defaults to api-dock.scramble_api)
 ```
 
-Without `--check`, the command compares the generated document with `snapshot.path`, prints changes grouped as breaking, additive, and cosmetic, writes the new snapshot, and exits 0. With `--check`, it never writes the snapshot: it exits 1 when at least one breaking change exists and 0 otherwise.
+Without `--check`, the command compares the generated document with `snapshot.path`, prints changes grouped as breaking, additive, and cosmetic, writes the new snapshot, and exits 0. With `--check`, it never writes the snapshot: it exits 1 when `snapshot.path` is missing or empty (`{}`), or when at least one breaking change exists, and 0 otherwise.
 
 Use it as a CI gate:
 
@@ -404,22 +421,70 @@ The command compares the generated document with the stored snapshot and never w
 
 `operation` can be `null` for a document- or component-level change. The command exits 0 even when the result contains breaking changes; use `sync --check` for gating.
 
+### Audit contract integrity and AI metadata
+
+```text
+api-dock:audit
+    --strict  Exit with code 1 when warnings are present as well as errors
+    --json    Emit the audit report as JSON
+```
+
+Audits every documented operation for contract errors (dangling `#/components/...` references, duplicate `operationId` or explicit `AiTool` names, malformed `AiChangelog` dates, and `#[AiExample]` request or response payloads that have drifted from the operation's schemas) and editorial warnings (missing summary, `#[AiHint]`, `#[AiExample]`, or `2xx` JSON response schema). Exits 1 on any error, or on warnings when `--strict` is passed.
+
+### Serve live MCP tools over STDIO
+
+```text
+api-dock:mcp-serve
+    --read-only  Expose and execute only safe read operations (GET and HEAD)
+    --header=    Default HTTP header ("Name: Value") sent with every tool call (repeatable)
+    --act-as=    Authenticatable user ID to impersonate on in-process calls (local/testing only)
+    --guard=     Auth guard used with --act-as (defaults to auth.defaults.guard)
+    --api=       Scramble API name to serve (defaults to api-dock.scramble_api)
+```
+
+Runs a JSON-RPC 2.0 Model Context Protocol server over `STDIN`/`STDOUT`. Tool schemas come straight from `McpToolExporter`, MCP `resources` expose `apidock://llms.txt`, `apidock://openapi.json`, `apidock://audit.json`, `apidock://diff.json`, `apidock://types.d.ts`, and `apidock://models/{name}`, and `tools/call` dispatches in-process against Laravel's HTTP kernel while discarding stray output buffering so `STDOUT` stays clean JSON-RPC. Pass a bearer credential through the `API_DOCK_MCP_TOKEN` environment variable rather than CLI flags so it never appears in the process list, or use `--act-as` during local development (refused outside `local` and `testing`).
+
+### Cache or clear the HTTP specification
+
+```text
+api-dock:cache
+    --api=  Scramble API name to cache (defaults to all configured APIs)
+api-dock:clear
+    --api=  Scramble API name whose cache file should be cleared (defaults to all configured APIs)
+```
+
+Writes or removes the compiled OpenAPI document at `cache.path` (`bootstrap/cache/api-dock.json` by default) and hooks into Laravel's `php artisan optimize` and `php artisan optimize:clear` lifecycle. Cached documents automatically adapt `APP_URL`-derived server origins (including subdirectory base paths) to the active HTTP request host and invalidate automatically when the registered route fingerprint changes (compatible with `php artisan route:cache`). Only `/api-dock/spec` and `/api-dock/diff` read this cache; Artisan commands (`sync`, `diff`, `audit`, `export`, `mcp-serve`) always inspect live code.
+
 ### Export artifacts
 
 ```text
 api-dock:export
-    --mcp       Write MCP tool definitions
-    --llms      Write the llms.txt bundle
-    --openapi   Write the generated OpenAPI document
-    --output=   Override the export directory
+    --mcp         Write MCP tool definitions
+    --llms        Write the llms.txt bundle
+    --openapi     Write the generated OpenAPI document
+    --typescript  Write TypeScript declarations (api-types.d.ts)
+    --api=        Scramble API name to export (defaults to api-dock.scramble_api)
+    --output=     Override the export directory
 ```
 
-Select one or more format flags in the same invocation. Files are named `mcp-tools.json`, `llms.txt`, and `openapi.json`. Without `--output=`, they are written under `ai.export_path`. The command exits 0 on success and 1 when no format is selected or an export fails.
+Select one or more format flags in the same invocation. Files are named `mcp-tools.json`, `llms.txt`, `openapi.json`, and `api-types.d.ts`. Without `--output=`, they are written under `ai.export_path` (or `<ai.export_path>/<api>` for a non-default `--api`). The command exits 0 on success and 1 when no format is selected or an export fails.
 
 ```bash
-php artisan api-dock:export --mcp --llms --openapi
+php artisan api-dock:export --mcp --llms --openapi --typescript
 php artisan api-dock:export --mcp --output=storage/app/agent-contracts
 ```
+
+### Verify live feature tests against the OpenAPI contract
+
+Every `Illuminate\Testing\TestResponse` receives an `assertMatchesApiDockContract()` macro (and `Lvntr\ApiDock\Testing\AssertsApiDockContract` provides `$this->assertMatchesApiDockContract($response)` for explicit trait usage):
+
+```php
+$this->getJson('/api/resources/res_42')
+    ->assertOk()
+    ->assertMatchesApiDockContract();
+```
+
+The assertion resolves the request's `(method, path)` against the generated OpenAPI document, verifies that the returned HTTP status code and request/response media types are documented, and validates the response body (including `streamJson` and schemaless responses) plus `2xx` JSON, form-encoded, and multipart request payloads against the declared schema.
 
 ## Try-it security contract
 
@@ -437,7 +502,9 @@ Only HTTP and HTTPS URLs are accepted. URLs carrying authority credentials, malf
 
 By default, credentials are scoped to the current Laravel session, and they are stored in it: the profile list lives in the session payload under `api-dock.try-it.profiles`, encrypted with the application's encrypter. There is no separate expiry to configure and none to get wrong — a profile lasts exactly as long as the session that created it, and logging out, which invalidates the session, takes every stored credential with it.
 
-Turning on `try_it.profile_persistence.enabled` replaces that with a second mode: the profile list moves to the cache, keyed by the authenticated user id (namespaced by the resolved auth guard, so two different guards or providers can never collide on the same numeric id — see `key_namespace` above for a tenant-per-database app that needs a further namespace) and still encrypted the same way. A cache write that fails outright (a `null` store, a driver error) raises instead of reporting success, since a saved-but-not-really-saved credential is a worse outcome than a visible error. In this mode a profile does **not** die with the session — logging out does not delete it, only an explicit `forget()`/delete or the configured `ttl_minutes` does — and it is shared live across every concurrent session of that user, not just a later re-login. This is a deliberate, opt-in trade-off; see [Configuration reference](#configuration-reference) for the two config keys and their defaults (`false` / 30 days) before turning it on. A profile also carries `server_variables`, the values substituted into a server template; that map is ordinary non-secret data and is returned in the clear like `base_url`, so a credential must never be put in it. Profile list and lookup responses omit the ciphertext and plaintext; they return only profile metadata and `credential_hint`, which is `****` for credentials of eight characters or fewer and `****` plus the last four characters otherwise. The outbound request path is the only code path that decrypts a credential. Reads never return a usable credential to the browser, so the panel does not regain one after profile creation. The browser keeps two stores, both bound to the current account so a different user on the same browser starts empty. The selected profile id, selected server, server variable values and plain base URL — all non-secret — live under `api-dock:try-it` in `localStorage`. The form values the reader typed per operation live under `api-dock:try-it-draft` in `sessionStorage`, so they survive a reload but are gone when the tab closes. Before a draft is stored, every header parameter is dropped, and so is any parameter detected as sensitive (a `password` format, `writeOnly`, a declared API-key name, or a credential-like name such as `password` or `client_secret`); a request body keeps its other fields and stores every such field empty, so a restored login form has only the password left to retype. A response that returns a token (`access_token`, `token`, `plainTextToken`, …) to a request whose body sent such a field — a login, a register, a refresh — is saved as a bearer profile and selected automatically, replacing the profile the previous login of the same operation created; a token in any other response is only offered through the key button in the response header. Neither store ever holds a credential, a credential header value, or a `credential_hint`. Detection is name-based, so a secret in an unrecognised field can still reach the tab-scoped draft — avoid typing a live secret into the form on a shared browser. One consequence is worth stating plainly: with the `cookie` session driver the whole session payload lives in the reader's browser, so the encrypted profile travels with it. Use a server-side session driver — `database`, `redis`, `file` — if you enable the try-it proxy.
+Turning on `try_it.profile_persistence.enabled` replaces that with a second mode: the profile list moves to the cache, keyed by the authenticated user id (namespaced by the resolved auth guard, so two different guards or providers can never collide on the same numeric id — see `key_namespace` above for a tenant-per-database app that needs a further namespace) and still encrypted the same way. A cache write that fails outright (a `null` store, a driver error) raises instead of reporting success, since a saved-but-not-really-saved credential is a worse outcome than a visible error. In this mode a profile does **not** die with the session — logging out does not delete it, only an explicit `forget()`/delete or the configured `ttl_minutes` does — and it is shared live across every concurrent session of that user, not just a later re-login. This is a deliberate, opt-in trade-off; see [Configuration reference](#configuration-reference) for the two config keys and their defaults (`false` / 30 days) before turning it on. A profile also carries `server_variables`, the values substituted into a server template; that map is ordinary non-secret data and is returned in the clear like `base_url`, so a credential must never be put in it. Profile list and lookup responses omit the ciphertext and plaintext; they return only profile metadata and `credential_hint`, which is `****` for credentials of eight characters or fewer and `****` plus the last four characters otherwise. The outbound request path is the only code path that decrypts a credential. Reads never return a usable credential to the browser, so the panel does not regain one after profile creation. The browser keeps two stores, both bound to the current account so a different user on the same browser starts empty. The selected profile id, selected server, server variable values and plain base URL — all non-secret — live under `api-dock:try-it` in `localStorage`. The form values the reader typed per operation live under `api-dock:try-it-draft` in `sessionStorage`, so they survive a reload but are gone when the tab closes. Before a draft is stored, every header parameter is dropped, and so is any parameter detected as sensitive (a `password` format, `writeOnly`, a declared API-key name, or a credential-like name such as `password` or `client_secret`); a request body keeps its other fields and stores every such field empty, so a restored login form has only the password left to retype. A response that returns a token (`access_token`, `token`, `plainTextToken`, …) to a request whose body sent such a field — a login, a register, a refresh — is saved as a bearer profile and selected automatically, replacing the profile the previous save of the same operation created for the same target (base URL and server variables), which the store reports in the `replaced` list of the `POST /api-dock/try-it/profiles` response — a profile saved by 0.0.9 carries no `source` and is never replaced, so delete it manually; a token in any other response is only offered through the key button in the response header. Neither store ever holds a credential, a credential header value, or a `credential_hint`. Detection is name-based, so a secret in an unrecognised field can still reach the tab-scoped draft — avoid typing a live secret into the form on a shared browser. One consequence is worth stating plainly: with the `cookie` session driver the whole session payload lives in the reader's browser, so the encrypted profile travels with it. Use a server-side session driver — `database`, `redis`, `file` — if you enable the try-it proxy.
+
+**Multipart uploads.** For a `multipart/form-data` body the panel sends `body_type: multipart` with `form_fields` and `form_files` in the JSON request; each file travels base64-encoded in `data`, and the server builds the multipart body. `try_it.max_request_bytes` applies to the built multipart body, base64 overhead excluded, so uploads need a raised cap, for example `'try_it' => ['max_request_bytes' => 5 * 1024 * 1024]` in `config/api-dock.php`. A field `name`, file `name` or `filename` containing CR, LF, a double quote, a backslash or NUL is rejected with 422, as is a `content_type` that is not a plain `type/subtype`.
 
 Response bodies are capped at `try_it.max_response_bytes`. Content beyond the cap is discarded, the returned body is truncated to the cap, and the response carries `truncated: true`; the proxy does not buffer an unbounded body. Hop-by-hop headers, cookies, forwarding headers, CSRF headers, proxy-prefixed headers, and browser `Sec-*` headers are stripped in both directions.
 
@@ -454,7 +521,7 @@ The server rejects a variable value containing any of `/`, `\`, `@`, `:`, `?`, `
 
 Generate artifacts with `php artisan api-dock:export --mcp --llms`. Give `llms.txt` to a model as API context when it needs a readable operation catalogue; it groups operations by their first tag and includes parameters, JSON request and response schemas, hints, pitfalls, optional examples, and changelog entries. Give `mcp-tools.json` to an MCP host that accepts tool definitions with `name`, `description`, and JSON Schema `inputSchema` fields.
 
-The MCP `inputSchema` merges path, query, and header parameters, followed by top-level properties from an `application/json` request body. Local `#/components/...` parameter and schema references are resolved. Path parameters are always required; other parameter and body requirements follow OpenAPI. When names collide, the first property keeps its name and the later property receives a deterministic source prefix: `query_id`, `header_id`, or `body_id`. A further collision appends `_2`, then `_3`, and so on. The renamed property's description records its source.
+The MCP `inputSchema` merges path, query, and header parameters, followed by top-level properties from an `application/json`, `+json`, `application/x-www-form-urlencoded`, or `multipart/form-data` request body. An operation whose `multipart/form-data` body contains a file field (`format: binary`, or `contentMediaType` without `contentEncoding`) is not exported: a JSON tool argument cannot carry a file part. Local `#/components/...` parameter and schema references are resolved. Path parameters are always required; other parameter and body requirements follow OpenAPI. When names collide, the first property keeps its name and the later property receives a deterministic source prefix: `query_id`, `header_id`, or `body_id`. A further collision appends `_2`, then `_3`, and so on. The renamed property's description records its source.
 
 Tool names use the first available value: `AiTool::$name`, OpenAPI `operationId`, or a lower-case `method_path` fallback. `AiTool(enabled: false)` always excludes an operation. With `ai.mcp_opt_in` enabled, an operation must explicitly carry `AiTool(enabled: true)`.
 

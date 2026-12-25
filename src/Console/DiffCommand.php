@@ -15,17 +15,21 @@ use Lvntr\ApiDock\Support\SpecDiffResult;
 final class DiffCommand extends Command
 {
     protected $signature = 'api-dock:diff
-        {--json : Emit the structured diff as JSON}';
+        {--json : Emit the structured diff as JSON}
+        {--api= : Scramble API name to inspect (defaults to api-dock.scramble_api)}';
 
     protected $description = 'Compare the generated OpenAPI document with the stored snapshot';
 
     /** @throws JsonException */
     public function handle(DocumentGenerator $documentGenerator): int
     {
-        $document = $documentGenerator();
+        $rawApi = $this->option('api');
+        $api = is_string($rawApi) && trim($rawApi) !== '' ? trim($rawApi) : null;
+
+        $document = $documentGenerator($api);
 
         $result = (new SpecDiffer)->diff(
-            OpenApiSnapshot::fromConfig()->read() ?? [],
+            OpenApiSnapshot::fromConfig($api)->read() ?? [],
             $document,
         );
 

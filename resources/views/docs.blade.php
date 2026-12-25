@@ -6,18 +6,12 @@
     // this request's storage will keep: with persistence on, a credential outlives
     // logout and is shared across the user's sessions.
     $profileStorage = \Lvntr\ApiDock\Support\AuthProfileStore::storageModeForCurrentRequest();
-    // Which account the browser's stored try-it state belongs to. An opaque stamp, not
-    // the id: the browser only has to tell one account apart from another, and the id
-    // itself would be a gratuitous disclosure. Guests get '', so they share as before.
-    // Guard-namespaced for the same reason AuthProfileStore::userCacheKey() is — two
-    // guards can resolve two different people to the same id.
-    $identity = \Illuminate\Support\Facades\Auth::id();
-    $identity = is_string($identity) || is_int($identity) ? (string) $identity : '';
-    $identity = $identity === '' ? '' : substr(hash_hmac(
-        'sha256',
-        (string) config('auth.defaults.guard', 'web').':'.$identity,
-        (string) config('app.key'),
-    ), 0, 16);
+    // Which account the browser's stored try-it state belongs to. Derived by the
+    // store itself so guard and tenant (`key_namespace`) scoping stay identical
+    // between server-side profiles and browser storage.
+    $identity = \Lvntr\ApiDock\Support\AuthProfileStore::browserIdentityForCurrentRequest();
+    $configuredApis = \Lvntr\ApiDock\ApiDockServiceProvider::configuredApis();
+    $defaultApi = \Lvntr\ApiDock\ApiDockServiceProvider::defaultHttpApi();
 @endphp
 <!DOCTYPE html>
 <html lang="{{ $locale }}">
@@ -39,6 +33,8 @@
         data-version="{{ \Lvntr\ApiDock\ApiDockServiceProvider::version() }}"
         data-profile-storage="{{ $profileStorage }}"
         data-identity="{{ $identity }}"
+        data-apis="{{ json_encode($configuredApis, JSON_THROW_ON_ERROR) }}"
+        data-default-api="{{ $defaultApi }}"
         @if ($profileStorage === \Lvntr\ApiDock\Support\AuthProfileStore::MODE_PERSISTENT)
         data-profile-lifetime-minutes="{{ \Lvntr\ApiDock\Support\AuthProfileStore::persistenceTtl() }}"
         @endif

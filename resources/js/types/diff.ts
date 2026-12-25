@@ -9,6 +9,7 @@ export interface SpecDiffChange {
 }
 
 export interface SpecDiffResult {
+  has_snapshot?: boolean
   has_breaking: boolean
   changes: SpecDiffChange[]
 }

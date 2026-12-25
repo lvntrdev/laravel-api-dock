@@ -6,8 +6,10 @@ namespace Lvntr\ApiDock\Console;
 
 use Illuminate\Console\Command;
 use JsonException;
+use Lvntr\ApiDock\ApiDockServiceProvider;
 use Lvntr\ApiDock\Export\LlmsTxtExporter;
 use Lvntr\ApiDock\Export\McpToolExporter;
+use Lvntr\ApiDock\Export\TypeScriptExporter;
 use Lvntr\ApiDock\Support\DocumentGenerator;
 use Throwable;
 
@@ -17,9 +19,11 @@ final class ExportCommand extends Command
         {--mcp : Write MCP tool definitions}
         {--llms : Write the llms.txt bundle}
         {--openapi : Write the generated OpenAPI document}
+        {--typescript : Write TypeScript declarations (api-types.d.ts)}
+        {--api= : Scramble API name to export (defaults to api-dock.scramble_api)}
         {--output= : Override the export directory}';
 
-    protected $description = 'Export API Dock artifacts for AI tools and OpenAPI consumers';
+    protected $description = 'Export API Dock artifacts for AI tools, TypeScript clients, and OpenAPI consumers';
 
     public function handle(DocumentGenerator $documentGenerator): int
     {
@@ -27,17 +31,21 @@ final class ExportCommand extends Command
             'mcp' => $this->option('mcp') === true,
             'llms' => $this->option('llms') === true,
             'openapi' => $this->option('openapi') === true,
+            'typescript' => $this->option('typescript') === true,
         ];
 
         if (! in_array(true, $formats, true)) {
-            $this->error('Select at least one export format: --mcp, --llms, or --openapi.');
+            $this->error('Select at least one export format: --mcp, --llms, --openapi, or --typescript.');
 
             return self::FAILURE;
         }
 
+        $rawApi = $this->option('api');
+        $api = is_string($rawApi) && trim($rawApi) !== '' ? trim($rawApi) : null;
+
         try {
-            $directory = $this->outputDirectory();
-            $document = $documentGenerator();
+            $directory = $this->outputDirectory($api);
+            $document = $documentGenerator($api);
             $artifacts = [];
 
             if ($formats['mcp']) {
@@ -50,6 +58,10 @@ final class ExportCommand extends Command
 
             if ($formats['openapi']) {
                 $artifacts['openapi.json'] = $this->json($document);
+            }
+
+            if ($formats['typescript']) {
+                $artifacts['api-types.d.ts'] = (new TypeScriptExporter)->export($document);
             }
 
             $this->ensureDirectoryExists($directory);
@@ -73,7 +85,7 @@ final class ExportCommand extends Command
         return self::SUCCESS;
     }
 
-    private function outputDirectory(): string
+    private function outputDirectory(?string $api): string
     {
         $option = $this->option('output');
 
@@ -85,6 +97,14 @@ final class ExportCommand extends Command
 
         if (! is_string($configured) || trim($configured) === '') {
             throw new \RuntimeException('The api-dock.ai.export_path configuration must be a non-empty string.');
+        }
+
+        if ($api !== null && $api !== ApiDockServiceProvider::scrambleApi()) {
+            if (! ApiDockServiceProvider::isValidApiIdentifier($api)) {
+                throw new \RuntimeException(sprintf('Invalid API Dock Scramble API identifier [%s].', $api));
+            }
+
+            return rtrim($configured, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.$api;
         }
 
         return $configured;

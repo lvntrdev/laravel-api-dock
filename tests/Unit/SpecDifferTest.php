@@ -851,6 +851,406 @@ it('classifies a securityScheme description edit as cosmetic, unlike a scheme ch
     expect($result->hasBreaking())->toBeFalse();
 });
 
+it('classifies a validation keyword tightened on a request body as breaking', function (array $before, array $after): void {
+    $result = (new SpecDiffer)->diff(
+        differTestReviewDocument('request', $before),
+        differTestReviewDocument('request', $after),
+    );
+
+    expect(differTestChangeKinds($result->toArray()['changes']))
+        ->toBe([['type' => 'schema_constraint_narrowed', 'severity' => 'breaking']]);
+    expect($result->toArray()['has_breaking'])->toBeTrue();
+})->with([
+    'const v1 -> v2' => [['type' => 'string', 'const' => 'v1'], ['type' => 'string', 'const' => 'v2']],
+    'uniqueItems added' => [
+        ['type' => 'array', 'items' => ['type' => 'string']],
+        ['type' => 'array', 'items' => ['type' => 'string'], 'uniqueItems' => true],
+    ],
+    'multipleOf 2 added' => [['type' => 'integer'], ['type' => 'integer', 'multipleOf' => 2]],
+    'multipleOf 2 -> 4' => [['type' => 'integer', 'multipleOf' => 2], ['type' => 'integer', 'multipleOf' => 4]],
+    'multipleOf 0.1 -> 0.3' => [['type' => 'number', 'multipleOf' => 0.1], ['type' => 'number', 'multipleOf' => 0.3]],
+    'multipleOf 2 -> 3' => [['type' => 'integer', 'multipleOf' => 2], ['type' => 'integer', 'multipleOf' => 3]],
+    'format added' => [['type' => 'string'], ['type' => 'string', 'format' => 'email']],
+    'format changed' => [['type' => 'string', 'format' => 'email'], ['type' => 'string', 'format' => 'uuid']],
+    'minProperties added' => [['type' => 'object'], ['type' => 'object', 'minProperties' => 1]],
+    'maxContains lowered' => [
+        ['type' => 'array', 'contains' => ['type' => 'string'], 'maxContains' => 3],
+        ['type' => 'array', 'contains' => ['type' => 'string'], 'maxContains' => 2],
+    ],
+    'nullable removed' => [['type' => 'string', 'nullable' => true], ['type' => 'string']],
+    'not changed' => [
+        ['type' => 'string', 'not' => ['const' => 'a']],
+        ['type' => 'string', 'not' => ['const' => 'b']],
+    ],
+    'unknown keyword added' => [['type' => 'object'], ['type' => 'object', 'dependentRequired' => ['a' => ['b']]]],
+]);
+
+it('classifies the same tightened validation keyword on a response as additive', function (array $before, array $after): void {
+    $result = (new SpecDiffer)->diff(
+        differTestReviewDocument('response', $before),
+        differTestReviewDocument('response', $after),
+    );
+
+    expect(differTestChangeKinds($result->toArray()['changes']))
+        ->toBe([['type' => 'schema_constraint_narrowed', 'severity' => 'additive']]);
+    expect($result->toArray()['has_breaking'])->toBeFalse();
+})->with([
+    'const added' => [['type' => 'string'], ['type' => 'string', 'const' => 'v1']],
+    'uniqueItems added' => [
+        ['type' => 'array', 'items' => ['type' => 'string']],
+        ['type' => 'array', 'items' => ['type' => 'string'], 'uniqueItems' => true],
+    ],
+    'multipleOf 2 added' => [['type' => 'integer'], ['type' => 'integer', 'multipleOf' => 2]],
+    'multipleOf 2 -> 4' => [['type' => 'integer', 'multipleOf' => 2], ['type' => 'integer', 'multipleOf' => 4]],
+    'format added' => [['type' => 'string'], ['type' => 'string', 'format' => 'email']],
+    'minProperties added' => [['type' => 'object'], ['type' => 'object', 'minProperties' => 1]],
+    'nullable removed' => [['type' => 'string', 'nullable' => true], ['type' => 'string']],
+]);
+
+it('reads a loosened validation keyword as additive on a request and breaking on a response', function (array $before, array $after): void {
+    $request = (new SpecDiffer)->diff(
+        differTestReviewDocument('request', $before),
+        differTestReviewDocument('request', $after),
+    );
+    $response = (new SpecDiffer)->diff(
+        differTestReviewDocument('response', $before),
+        differTestReviewDocument('response', $after),
+    );
+
+    expect(differTestChangeKinds($request->toArray()['changes']))
+        ->toBe([['type' => 'schema_constraint_widened', 'severity' => 'additive']]);
+    expect(differTestChangeKinds($response->toArray()['changes']))
+        ->toBe([['type' => 'schema_constraint_widened', 'severity' => 'breaking']]);
+})->with([
+    'const removed' => [['type' => 'string', 'const' => 'v1'], ['type' => 'string']],
+    'multipleOf 4 -> 2' => [['type' => 'integer', 'multipleOf' => 4], ['type' => 'integer', 'multipleOf' => 2]],
+    'nullable added' => [['type' => 'string'], ['type' => 'string', 'nullable' => true]],
+    'uniqueItems dropped' => [
+        ['type' => 'array', 'items' => ['type' => 'string'], 'uniqueItems' => true],
+        ['type' => 'array', 'items' => ['type' => 'string']],
+    ],
+    // An absent minContains means 1, so an explicit 0 loosens it.
+    'minContains 0 added' => [
+        ['type' => 'array', 'contains' => ['type' => 'string']],
+        ['type' => 'array', 'contains' => ['type' => 'string'], 'minContains' => 0],
+    ],
+]);
+
+it('keeps annotation keyword edits cosmetic on a request body', function (array $before, array $after): void {
+    $result = (new SpecDiffer)->diff(
+        differTestReviewDocument('request', $before),
+        differTestReviewDocument('request', $after),
+    );
+
+    expect(differTestChangeKinds($result->toArray()['changes']))
+        ->toBe([['type' => 'cosmetic_change', 'severity' => 'cosmetic']]);
+    expect($result->toArray()['has_breaking'])->toBeFalse();
+})->with([
+    'description changed' => [
+        ['type' => 'string', 'description' => 'Old.'],
+        ['type' => 'string', 'description' => 'New.'],
+    ],
+    'readOnly added' => [['type' => 'string'], ['type' => 'string', 'readOnly' => true]],
+    'default changed' => [['type' => 'string', 'default' => 'a'], ['type' => 'string', 'default' => 'b']],
+]);
+
+it('reports no change for a multipleOf respelled from int to float', function (): void {
+    $result = (new SpecDiffer)->diff(
+        differTestReviewDocument('request', ['type' => 'number', 'multipleOf' => 2]),
+        differTestReviewDocument('request', ['type' => 'number', 'multipleOf' => 2.0]),
+    );
+
+    expect($result->toArray()['changes'])->toBe([]);
+});
+
+it('compares typeless schemas and not-schemas instead of skipping them', function (): void {
+    $differ = new SpecDiffer;
+
+    $constChange = $differ->diff(
+        differTestDocument(['/v' => ['post' => [
+            'parameters' => [['name' => 'v', 'in' => 'query', 'schema' => ['const' => 'v1']]],
+            'requestBody' => ['content' => ['application/json' => ['schema' => ['const' => 'v1']]]],
+            'responses' => ['200' => ['description' => 'OK']],
+        ]]]),
+        differTestDocument(['/v' => ['post' => [
+            'parameters' => [['name' => 'v', 'in' => 'query', 'schema' => ['const' => 'v2']]],
+            'requestBody' => ['content' => ['application/json' => ['schema' => ['const' => 'v2']]]],
+            'responses' => ['200' => ['description' => 'OK']],
+        ]]]),
+    );
+
+    expect($constChange->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($constChange->toArray()['changes']))->toBe([
+            ['type' => 'schema_constraint_narrowed', 'severity' => 'breaking'],
+            ['type' => 'schema_constraint_narrowed', 'severity' => 'breaking'],
+        ]);
+
+    $notChange = $differ->diff(
+        differTestRequestSchemaDocument(['not' => ['type' => 'string']]),
+        differTestRequestSchemaDocument(['not' => ['type' => ['string', 'integer']]]),
+    );
+
+    expect($notChange->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($notChange->toArray()['changes']))->toBe([
+            ['type' => 'schema_constraint_narrowed', 'severity' => 'breaking'],
+        ]);
+});
+
+it('classifies prefixItems additions and removals according to direction and items closure', function (): void {
+    $differ = new SpecDiffer;
+    $unconstrained = ['type' => 'array'];
+    $tupleConstrained = ['type' => 'array', 'prefixItems' => [['type' => 'integer']]];
+
+    $requestAdded = $differ->diff(
+        differTestRequestSchemaDocument($unconstrained),
+        differTestRequestSchemaDocument($tupleConstrained),
+    );
+    $responseAdded = $differ->diff(
+        differTestSchemaDocument($unconstrained),
+        differTestSchemaDocument($tupleConstrained),
+    );
+
+    expect($requestAdded->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($requestAdded->toArray()['changes']))->toBe([
+            ['type' => 'schema_constraint_narrowed', 'severity' => 'breaking'],
+        ]);
+    expect($responseAdded->hasBreaking())->toBeFalse()
+        ->and(differTestChangeKinds($responseAdded->toArray()['changes']))->toBe([
+            ['type' => 'schema_constraint_narrowed', 'severity' => 'additive'],
+        ]);
+});
+
+it('classifies removing an entire requestBody as breaking and adding an optional one as additive', function (): void {
+    $differ = new SpecDiffer;
+    $withBody = differTestDocument(['/orders' => ['post' => [
+        'requestBody' => ['content' => ['application/json' => ['schema' => ['type' => 'object']]]],
+        'responses' => ['200' => ['description' => 'OK']],
+    ]]]);
+    $withoutBody = differTestDocument(['/orders' => ['post' => [
+        'responses' => ['200' => ['description' => 'OK']],
+    ]]]);
+
+    $removed = $differ->diff($withBody, $withoutBody);
+    $added = $differ->diff($withoutBody, $withBody);
+
+    expect($removed->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($removed->toArray()['changes']))->toBe([
+            ['type' => 'schema_block_removed', 'severity' => 'breaking'],
+        ]);
+    expect($added->hasBreaking())->toBeFalse()
+        ->and(differTestChangeKinds($added->toArray()['changes']))->toBe([
+            ['type' => 'schema_block_added', 'severity' => 'additive'],
+        ]);
+});
+
+it('classifies Scramble OpenAPI 3.1 nullable $ref wrappers by nullability direction', function (): void {
+    $differ = new SpecDiffer;
+    $components = ['schemas' => ['Status' => ['type' => 'string', 'enum' => ['open', 'closed']]]];
+    $nonNull = ['$ref' => '#/components/schemas/Status'];
+    $nullable = ['anyOf' => [['$ref' => '#/components/schemas/Status'], ['type' => 'null']]];
+
+    $reqNonNull = differTestReviewDocument('request', $nonNull) + ['components' => $components];
+    $reqNullable = differTestReviewDocument('request', $nullable) + ['components' => $components];
+    $resNonNull = differTestReviewDocument('response', $nonNull) + ['components' => $components];
+    $resNullable = differTestReviewDocument('response', $nullable) + ['components' => $components];
+
+    expect($differ->diff($reqNonNull, $reqNullable)->hasBreaking())->toBeFalse()
+        ->and(differTestChangeKinds($differ->diff($reqNonNull, $reqNullable)->toArray()['changes']))->toBe([
+            ['type' => 'type_widened', 'severity' => 'additive'],
+        ]);
+    expect($differ->diff($reqNullable, $reqNonNull)->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($differ->diff($reqNullable, $reqNonNull)->toArray()['changes']))->toBe([
+            ['type' => 'type_narrowed', 'severity' => 'breaking'],
+        ]);
+    expect($differ->diff($resNonNull, $resNullable)->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($differ->diff($resNonNull, $resNullable)->toArray()['changes']))->toBe([
+            ['type' => 'type_widened', 'severity' => 'breaking'],
+        ]);
+    expect($differ->diff($resNullable, $resNonNull)->hasBreaking())->toBeFalse()
+        ->and(differTestChangeKinds($differ->diff($resNullable, $resNonNull)->toArray()['changes']))->toBe([
+            ['type' => 'type_narrowed', 'severity' => 'additive'],
+        ]);
+});
+
+/**
+ * `POST /review` with $schema as the `version` property of either the request
+ * body or the 200 response body.
+ *
+ * @param  'request'|'response'  $side
+ * @param  array<string, mixed>  $schema
+ * @return array<string, mixed>
+ */
+function differTestReviewDocument(string $side, array $schema): array
+{
+    $body = ['content' => ['application/json' => ['schema' => [
+        'type' => 'object',
+        'properties' => ['version' => $schema],
+    ]]]];
+    $operation = ['responses' => ['200' => ['description' => 'OK']]];
+
+    if ($side === 'request') {
+        $operation['requestBody'] = $body;
+    } else {
+        $operation['responses']['200'] += $body;
+    }
+
+    return differTestDocument(['/review' => ['post' => $operation]]);
+}
+
+it('catches request breaking changes on overlapping oneOf removal, bool-to-number exclusiveMinimum, allOf required addition, and numeric property names', function (): void {
+    $differ = new SpecDiffer;
+
+    // 1. Removing a `oneOf` branch on a request even when both branches share scalar `type: string` or `number`/`integer`.
+    $oneOfRemoved = $differ->diff(
+        differTestRequestSchemaDocument([
+            'oneOf' => [
+                ['type' => 'string', 'format' => 'email'],
+                ['type' => 'string', 'format' => 'uuid'],
+            ],
+        ]),
+        differTestRequestSchemaDocument([
+            'oneOf' => [
+                ['type' => 'string', 'format' => 'email'],
+            ],
+        ]),
+    );
+    expect($oneOfRemoved->hasBreaking())->toBeTrue();
+
+    // 2. Upgrading `exclusiveMinimum` from boolean to numeric tighter bound on a request.
+    $exclusiveMinFromFalse = $differ->diff(
+        differTestRequestSchemaDocument(['type' => 'number', 'exclusiveMinimum' => false]),
+        differTestRequestSchemaDocument(['type' => 'number', 'exclusiveMinimum' => 5]),
+    );
+    $exclusiveMinFromTrueTighter = $differ->diff(
+        differTestRequestSchemaDocument(['type' => 'number', 'minimum' => 5, 'exclusiveMinimum' => true]),
+        differTestRequestSchemaDocument(['type' => 'number', 'exclusiveMinimum' => 10]),
+    );
+    $exclusiveMinEquivalent30To31 = $differ->diff(
+        differTestRequestSchemaDocument(['type' => 'number', 'minimum' => 5, 'exclusiveMinimum' => true]),
+        differTestRequestSchemaDocument(['type' => 'number', 'exclusiveMinimum' => 5]),
+    );
+
+    expect($exclusiveMinFromFalse->hasBreaking())->toBeTrue()
+        ->and($exclusiveMinFromTrueTighter->hasBreaking())->toBeTrue()
+        ->and($exclusiveMinEquivalent30To31->changes)->toBe([]);
+
+    // 3. Adding a new `required` property inside an `allOf` member that does not redeclare `properties`.
+    $baseDoc = static function (array $requiredList): array {
+        $doc = differTestRequestSchemaDocument([
+            'allOf' => [
+                ['$ref' => '#/components/schemas/BaseInput'],
+                ['required' => $requiredList],
+            ],
+        ]);
+        $doc['components'] = [
+            'schemas' => [
+                'BaseInput' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'name' => ['type' => 'string'],
+                        'email' => ['type' => 'string'],
+                    ],
+                ],
+            ],
+        ];
+
+        return $doc;
+    };
+
+    $allOfRequiredAdded = $differ->diff($baseDoc(['name']), $baseDoc(['name', 'email']));
+    expect($allOfRequiredAdded->hasBreaking())->toBeTrue()
+        ->and(array_column($allOfRequiredAdded->toArray()['changes'], 'type'))
+        ->toContain('required_body_property_added');
+
+    // 4. Numeric property names (`"0"`, `"200"`) must not throw a TypeError in PHP arrays.
+    $numericProps = $differ->diff(
+        differTestSchemaDocument([
+            'type' => 'object',
+            'properties' => [
+                '0' => ['type' => 'string'],
+                '200' => ['type' => 'integer'],
+            ],
+        ]),
+        differTestSchemaDocument([
+            'type' => 'object',
+            'properties' => [
+                '0' => ['type' => 'string'],
+            ],
+        ]),
+    );
+    expect($numericProps->hasBreaking())->toBeTrue()
+        ->and(array_column($numericProps->toArray()['changes'], 'type'))
+        ->toContain('response_property_removed');
+});
+
+it('catches boolean schema flips, closed-object request property removals, const [] vs {}, and OAS 3.0/3.1 nullable equivalence', function (): void {
+    $differ = new SpecDiffer;
+
+    // 1. Property schema `true` / `{}` -> `false` is breaking on request, additive on response; `true` <-> `{}` is unchanged.
+    $reqTrueToFalse = $differ->diff(
+        differTestRequestSchemaDocument(['type' => 'object', 'properties' => ['meta' => true]]),
+        differTestRequestSchemaDocument(['type' => 'object', 'properties' => ['meta' => false]]),
+    );
+    $reqEmptyToFalse = $differ->diff(
+        differTestRequestSchemaDocument(['type' => 'object', 'properties' => ['meta' => new stdClass]]),
+        differTestRequestSchemaDocument(['type' => 'object', 'properties' => ['meta' => false]]),
+    );
+    $resFalseToTrue = $differ->diff(
+        differTestSchemaDocument(['type' => 'object', 'properties' => ['meta' => false]]),
+        differTestSchemaDocument(['type' => 'object', 'properties' => ['meta' => true]]),
+    );
+    $trueVsEmptyObj = $differ->diff(
+        differTestSchemaDocument(['type' => 'object', 'properties' => ['meta' => true]]),
+        differTestSchemaDocument(['type' => 'object', 'properties' => ['meta' => new stdClass]]),
+    );
+
+    expect($reqTrueToFalse->hasBreaking())->toBeTrue()
+        ->and($reqEmptyToFalse->hasBreaking())->toBeTrue()
+        ->and($resFalseToTrue->hasBreaking())->toBeTrue()
+        ->and($trueVsEmptyObj->changes)->toBe([]);
+
+    // 2. Removing a request property under `additionalProperties: false` is breaking.
+    $closedReqRemoved = $differ->diff(
+        differTestRequestSchemaDocument([
+            'type' => 'object',
+            'additionalProperties' => false,
+            'properties' => [
+                'keep' => ['type' => 'string'],
+                'dropped' => ['type' => 'string'],
+            ],
+        ]),
+        differTestRequestSchemaDocument([
+            'type' => 'object',
+            'additionalProperties' => false,
+            'properties' => [
+                'keep' => ['type' => 'string'],
+            ],
+        ]),
+    );
+    expect($closedReqRemoved->hasBreaking())->toBeTrue()
+        ->and(differTestChangeKinds($closedReqRemoved->toArray()['changes']))
+        ->toBe([['type' => 'request_property_removed', 'severity' => 'breaking']]);
+
+    // 3. `const: []` -> `const: {}` (`new stdClass`) is breaking, while `const: {}` -> `const: {}` is unchanged.
+    $constArrayToObject = $differ->diff(
+        differTestSchemaDocument(['const' => []]),
+        differTestSchemaDocument(['const' => new stdClass]),
+    );
+    $constObjectSame = $differ->diff(
+        differTestSchemaDocument(['const' => new stdClass]),
+        differTestSchemaDocument(['const' => new stdClass]),
+    );
+    expect($constArrayToObject->hasBreaking())->toBeTrue()
+        ->and($constObjectSame->changes)->toBe([]);
+
+    // 4. OAS 3.0 `{type: 'string', nullable: true}` <-> OAS 3.1 `{type: ['string', 'null']}` is unchanged on both request and response.
+    $oas30 = ['type' => 'string', 'nullable' => true];
+    $oas31 = ['type' => ['string', 'null']];
+    expect($differ->diff(differTestSchemaDocument($oas30), differTestSchemaDocument($oas31))->changes)->toBe([])
+        ->and($differ->diff(differTestSchemaDocument($oas31), differTestSchemaDocument($oas30))->changes)->toBe([])
+        ->and($differ->diff(differTestRequestSchemaDocument($oas30), differTestRequestSchemaDocument($oas31))->changes)->toBe([]);
+});
+
 /**
  * @param  array<string, mixed>  $paths
  * @return array<string, mixed>

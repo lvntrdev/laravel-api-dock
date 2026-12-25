@@ -91,11 +91,26 @@ final readonly class AuthProfileStore
     ) {}
 
     /**
-     * @param  array{label?: string, base_url?: string, scheme?: string, credential?: string, credential_header?: string, server_variables?: array<string, string>}  $attributes
-     * @return array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string}
+     * A non-empty `source` makes this a replace: every stored profile carrying the
+     * same `source` and pointing at the same target (normalized `base_url` plus
+     * order-insensitive `server_variables`) is removed in the SAME read-modify-write
+     * that inserts the new record, before the `max_profiles` cap is applied. Their
+     * ids come back through `$replaced` only once that write has succeeded; if
+     * anything throws first, nothing has been removed. A profile without a
+     * `source` — a manual one, or one written before the field existed — is never
+     * matched.
+     *
+     * @param  array{label?: string, base_url?: string, scheme?: string, credential?: string, credential_header?: string, server_variables?: array<string, string>, source?: string}  $attributes
+     * @param  list<string>  $replaced
+     *
+     * @param-out list<string> $replaced
+     *
+     * @return array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string, source: string}
      */
-    public function put(array $attributes): array
+    public function put(array $attributes, array &$replaced = []): array
     {
+        $replaced = [];
+
         $scheme = strtolower(trim($attributes['scheme'] ?? 'bearer'));
 
         if (! in_array($scheme, self::SCHEMES, true)) {
@@ -130,9 +145,30 @@ final readonly class AuthProfileStore
             'credential_hint' => self::mask($credential),
             // Ciphertext only. The plaintext never touches the session driver.
             'credential' => $this->encrypter->encrypt($credential),
+            // Non-secret: which panel flow created the profile, so a later save
+            // from the same flow can replace it. Empty for a manual profile.
+            'source' => trim($attributes['source'] ?? ''),
         ];
 
-        $this->mutate(function (array $profiles) use ($id, $record): array {
+        /** @var list<string> $removed */
+        $removed = [];
+
+        $this->mutate(function (array $profiles) use ($id, $record, &$removed): array {
+            $removed = [];
+
+            // Removed before the insert and the cap below, so a full list sheds
+            // the stale record rather than the user's oldest unrelated one.
+            if ($record['source'] !== '') {
+                $target = self::target($record);
+
+                foreach ($profiles as $existingId => $profile) {
+                    if (($profile['source'] ?? null) === $record['source'] && self::target($profile) === $target) {
+                        unset($profiles[$existingId]);
+                        $removed[] = $existingId;
+                    }
+                }
+            }
+
             $profiles[$id] = $record;
 
             // Every request unserializes the whole session payload, so an uncapped
@@ -147,13 +183,17 @@ final readonly class AuthProfileStore
             return $profiles;
         });
 
+        // Reached only once the write went through: a failed write throws past
+        // this line, and the caller is never told a profile is gone that is not.
+        $replaced = $removed;
+
         return self::withoutCredential($record);
     }
 
     /**
      * Masked view of every profile in the session. This is the default read path.
      *
-     * @return list<array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string}>
+     * @return list<array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string, source: string}>
      */
     public function all(): array
     {
@@ -166,7 +206,7 @@ final readonly class AuthProfileStore
     /**
      * Masked view of a single profile.
      *
-     * @return array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string}|null
+     * @return array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string, source: string}|null
      */
     public function find(string $profileId): ?array
     {
@@ -218,6 +258,53 @@ final readonly class AuthProfileStore
         return self::persistenceEnabled() && self::userCacheKey() !== null
             ? self::MODE_PERSISTENT
             : self::MODE_SESSION;
+    }
+
+    /**
+     * Opaque per-account stamp (`data-identity`) the browser binds its remembered
+     * try-it preferences, drafts and redacted responses to.
+     *
+     * Derived from the same tenant + guard + user-id tuple as {@see userCacheKey()},
+     * so two tenants whose per-database `users` tables both start at id 1 never
+     * share browser storage on a common origin. Guests get `''`. When a tenant
+     * `key_namespace` is configured and failed (`false`), the stamp falls back to
+     * the current session id so one unresolved request cannot collide with another.
+     */
+    public static function browserIdentityForCurrentRequest(): string
+    {
+        /** @var mixed $userId */
+        $userId = Auth::id();
+
+        if (! is_string($userId) && ! is_int($userId)) {
+            return '';
+        }
+
+        $userId = (string) $userId;
+
+        if ($userId === '') {
+            return '';
+        }
+
+        /** @var mixed $guard */
+        $guard = config('auth.defaults.guard', 'web');
+        $guard = is_string($guard) && $guard !== '' ? $guard : 'web';
+
+        $namespace = self::tenantNamespace();
+
+        if ($namespace === null) {
+            $subject = $guard.':'.$userId;
+        } elseif (is_string($namespace)) {
+            $subject = $namespace.':'.$guard.':'.$userId;
+        } else {
+            $sessionId = Session::isStarted() ? Session::getId() : '';
+            $subject = 'unscoped:'.($sessionId !== '' ? $sessionId : bin2hex(random_bytes(8))).':'.$guard.':'.$userId;
+        }
+
+        /** @var mixed $appKey */
+        $appKey = config('app.key', '');
+        $key = is_string($appKey) ? $appKey : '';
+
+        return substr(hash_hmac('sha256', $subject, $key), 0, 16);
     }
 
     /**
@@ -482,7 +569,7 @@ final readonly class AuthProfileStore
 
     /**
      * @param  array<string, mixed>  $profile
-     * @return array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string}
+     * @return array{id: string, label: string, base_url: string, server_variables: array<string, string>, scheme: string, credential_header: string|null, credential_hint: string, source: string}
      */
     private static function withoutCredential(array $profile): array
     {
@@ -498,6 +585,30 @@ final readonly class AuthProfileStore
             'scheme' => is_string($profile['scheme'] ?? null) ? $profile['scheme'] : 'bearer',
             'credential_header' => is_string($header) ? $header : null,
             'credential_hint' => is_string($profile['credential_hint'] ?? null) ? $profile['credential_hint'] : '****',
+            // Additive field, like server_variables: '' for a pre-existing record.
+            'source' => is_string($profile['source'] ?? null) ? $profile['source'] : '',
+        ];
+    }
+
+    /**
+     * The target a profile authenticates against, in the form `put()` stores it:
+     * the trimmed `base_url` and the bounded `server_variables` map, key-sorted so
+     * the same environment entered in another order still compares equal.
+     *
+     * @param  array<string, mixed>  $profile
+     * @return array{string, array<string, string>}
+     */
+    private static function target(array $profile): array
+    {
+        $variables = self::serverVariables($profile['server_variables'] ?? []);
+        ksort($variables, SORT_STRING);
+
+        $rawBaseUrl = is_string($profile['base_url'] ?? null) ? trim($profile['base_url']) : '';
+        $normalisedBaseUrl = $rawBaseUrl !== '' ? rtrim($rawBaseUrl, '/') : '';
+
+        return [
+            $normalisedBaseUrl,
+            $variables,
         ];
     }
 
