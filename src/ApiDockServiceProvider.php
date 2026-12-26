@@ -10,6 +10,7 @@ use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Foundation\Http\Middleware\TrimStrings;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\HtmlString;
 use Illuminate\Testing\TestResponse;
 use InvalidArgumentException;
 use Lvntr\ApiDock\Console\AgentGuideCommand;
@@ -24,6 +25,7 @@ use Lvntr\ApiDock\Extensions\AiMetadataOperationExtension;
 use Lvntr\ApiDock\Extensions\FeatureOperationExtension;
 use Lvntr\ApiDock\Http\Middleware\ApiDockAccess;
 use Lvntr\ApiDock\Testing\ContractAssertion;
+use RuntimeException;
 use Spatie\LaravelPackageTools\Package;
 use Spatie\LaravelPackageTools\PackageServiceProvider;
 use Symfony\Component\HttpFoundation\Response;
@@ -38,6 +40,11 @@ final class ApiDockServiceProvider extends PackageServiceProvider
      * only authority at runtime is Composer's installed metadata.
      */
     public const VERSION = 'dev';
+
+    /**
+     * The rendered ` nonce="…"` attribute, or an empty string when no nonce is set.
+     */
+    private static string $nonceAttribute = '';
 
     /**
      * The installed package version, as Composer resolved it.
@@ -86,17 +93,7 @@ final class ApiDockServiceProvider extends PackageServiceProvider
         TrimStrings::skipWhen(fn (Request $request): bool => $request->isMethod('POST')
             && $request->is(trim((string) config('api-dock.route_prefix', 'api-dock'), '/').'/try-it'));
 
-        // The compiled panel lives in `public/vendor/api-dock`, which Composer never touches:
-        // without a republish an upgraded package keeps serving the previous bundle. Laravel's
-        // own `post-autoload-dump` script republishes everything tagged `laravel-assets` with
-        // `--force`, so registering the directory under that tag as well makes `composer update`
-        // refresh it on its own. Spatie's `hasAssets()` registers the same directory under
-        // `api-dock-assets`, which stays available for a deliberate manual publish.
         if ($this->app->runningInConsole()) {
-            $this->publishes([
-                $this->package->basePath('/../resources/dist') => public_path('vendor/api-dock'),
-            ], 'laravel-assets');
-
             $this->optimizes(
                 optimize: 'api-dock:cache',
                 clear: 'api-dock:clear',
@@ -281,13 +278,84 @@ final class ApiDockServiceProvider extends PackageServiceProvider
     }
 
     /**
+     * The panel stylesheet, fonts included, as an inline `<style>` element.
+     *
+     * Read from the package itself, so the page always matches the installed version and
+     * nothing has to be published to `public/`.
+     */
+    public static function css(): HtmlString
+    {
+        $css = self::escapeInlineCss(self::readDist('api-dock.css'));
+
+        return new HtmlString('<style'.self::$nonceAttribute.'>'.$css.'</style>');
+    }
+
+    /**
+     * The panel application as an inline `<script>` element.
+     *
+     * A module script runs after the document is parsed, so the mount element exists
+     * wherever the view prints this.
+     */
+    public static function js(): HtmlString
+    {
+        $js = self::escapeInlineJs(self::readDist('api-dock.js'));
+
+        return new HtmlString('<script type="module"'.self::$nonceAttribute.'>'.$js.'</script>');
+    }
+
+    /**
+     * Set the CSP nonce printed on the panel's `<style>` and `<script>` elements.
+     *
+     * Call it on every request that sends a CSP header: the value is static, so a
+     * long-running worker keeps the last one. `null` removes the attribute.
+     */
+    public static function cspNonce(?string $nonce): void
+    {
+        self::$nonceAttribute = $nonce === null || $nonce === '' ? '' : ' nonce="'.e($nonce).'"';
+    }
+
+    private static function readDist(string $file): string
+    {
+        $path = dirname(__DIR__).'/resources/dist/'.$file;
+        $contents = @file_get_contents($path);
+
+        if ($contents === false) {
+            throw new RuntimeException(
+                "API Dock cannot read its compiled asset [{$path}]. Reinstall lvntr/api-dock, or run `npm run build` in a source checkout.",
+            );
+        }
+
+        return $contents;
+    }
+
+    /**
+     * `<\/` is the same text as `</` in a CSS string, but does not close the element.
+     */
+    private static function escapeInlineCss(string $css): string
+    {
+        return (string) preg_replace('~</(?=style)~i', '<\\\\/', $css);
+    }
+
+    /**
+     * `\x3C` is `<` in both a string and a regex literal, but not to the HTML parser.
+     *
+     * `<!--` is covered too: after it, a `<script` in the bundle would make the parser
+     * skip the real closing tag.
+     */
+    private static function escapeInlineJs(string $js): string
+    {
+        return (string) preg_replace('~<(?=/script|!--)~i', '\x3C', $js);
+    }
+
+    /**
      * URL for a published package asset, fingerprinted by its own mtime.
      *
-     * The published file keeps one filename forever, so without this a browser
-     * that cached `api-dock.js` once serves that copy after every upgrade: the
-     * operator republishes, sees the new bytes on disk, and the page still runs
-     * the old bundle. The mtime changes on exactly the event that matters —
-     * `vendor:publish` overwriting the file — and needs no build manifest.
+     * The published file keeps one filename forever, so without the fingerprint a browser
+     * that cached `api-dock.js` once serves that copy after every upgrade. The mtime
+     * changes when `vendor:publish` overwrites the file, and needs no build manifest.
+     *
+     * @deprecated 1.0.0 The package view inlines its assets through `css()` and `js()`.
+     *             Kept through 1.x for applications that published the older view.
      */
     public static function assetUrl(string $file): string
     {

@@ -17,9 +17,3 @@
 /tests              export-ignore
 /tsconfig.json      export-ignore
 /vite.config.ts     export-ignore
-
-# Derlenmiş varlıklar — diff'te binary sayılsın.
-resources/dist/*.woff   binary
-resources/dist/*.woff2  binary
-resources/dist/*.ttf    binary
-resources/dist/*.eot    binary

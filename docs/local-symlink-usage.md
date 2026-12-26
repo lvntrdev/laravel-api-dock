@@ -35,21 +35,14 @@ composer update lvntr/api-dock --with-all-dependencies
 `vendor/lvntr/api-dock` is now a symlink into this repo — edits here show up
 in the consuming app immediately, no `composer update` needed per change.
 
-## Serve the built panel live
+## See panel changes
 
-The panel is served from `public/vendor/api-dock`, which is a **copy** of this
-repo's `resources/dist` made by `vendor:publish` — the Composer symlink does not
-reach it. Replace that copy with a symlink once, in the consuming app:
+The panel page reads `resources/dist` from the package, so the Composer symlink
+covers it too. Run `npm run build` here and reload the page.
 
-```bash
-rm -rf public/vendor/api-dock
-ln -s ../../vendor/lvntr/api-dock/resources/dist public/vendor/api-dock
-```
-
-Every `npm run build` here is then served immediately. The asset URL carries the
-file's modification time, so the browser cache does not hold the old bundle. To
-undo it, remove the link and run
-`php artisan vendor:publish --tag=api-dock-assets --force`.
+If the consuming app published the view before 1.0, it still loads the files in
+`public/vendor/api-dock`. Move it to the new view first, see
+[If you published the view before 1.0](../README.md#if-you-published-the-view-before-10).
 
 ## Before you link: note the current version
 
@@ -63,7 +56,7 @@ composer show lvntr/api-dock | grep versions
 ## Unlink it (back to the old version)
 
 1. Revert the requirement to the version constraint you noted above (e.g.
-   `"~0.0.9"`).
+   `"^1.0"`).
 2. Remove only the `path` entry from `repositories`. Keep the `vcs` entry
    from [Installation](../README.md#installation) — the package is not on
    Packagist, so without it Composer cannot find the package. If you

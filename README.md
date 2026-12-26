@@ -63,20 +63,21 @@ The package is not published on Packagist. Point Composer at the repository, the
 ```
 
 ```bash
-composer require lvntr/api-dock:~0.0.1
+composer require lvntr/api-dock:^1.0
 ```
 
-Composer reads the tags of that repository, so a constraint resolves to a released tag exactly as it would through Packagist. The Composer package name stays `lvntr/api-dock` even though the repository is named `laravel-api-dock`. A caret constraint on a `0.0.x` version is exact in Composer — `^0.0.1` allows only `0.0.1` — so this uses `~0.0.1` instead, which accepts every later `0.0.x` release, matching what a plain `composer update` needs while the package is pre-0.1.
+Composer reads the tags of that repository, so a constraint resolves to a released tag exactly as it would through Packagist. The Composer package name stays `lvntr/api-dock` even though the repository is named `laravel-api-dock`.
 
-Laravel discovers `Lvntr\ApiDock\ApiDockServiceProvider` through the package manifest. Publish only what the application needs:
+Laravel discovers `Lvntr\ApiDock\ApiDockServiceProvider` through the package manifest, and the panel works right away. There is no asset publishing step: the page carries its JavaScript, CSS and fonts inline, read from the installed package.
+
+Publish the config or the view only when you want to change them:
 
 ```bash
 php artisan vendor:publish --tag=api-dock-config
-php artisan vendor:publish --tag=api-dock-assets
 php artisan vendor:publish --tag=api-dock-views
 ```
 
-The `api-dock-config` tag writes `config/api-dock.php`. The `api-dock-assets` tag copies the built SPA files to `public/vendor/api-dock`. The `api-dock-views` tag writes the overridable view to `resources/views/vendor/api-dock`.
+The `api-dock-config` tag writes `config/api-dock.php`. The `api-dock-views` tag writes the overridable view to `resources/views/vendor/api-dock`.
 
 API Dock does not register a Scramble API of its own. It documents the API named by `scramble_api` — `default` unless you change it, which is the one a bare `Scramble::configure()` in your application sets up — and appends its operation transformers to it. Your route filter, servers and transformers therefore apply unchanged, and the spec route, snapshots, diffs and exports all use that same generator. If your documented surface lives in a named API (`Scramble::registerApi('v2', ...)`), set `scramble_api` to that name.
 
@@ -100,19 +101,32 @@ All paths change with `route_prefix`. Every route receives the configured `middl
 composer update lvntr/api-dock
 ```
 
-That single command is enough. The compiled panel in `public/vendor/api-dock` is republished automatically:
-the package registers that directory under Laravel's `laravel-assets` tag, and Laravel's own
-`post-autoload-dump` script runs `vendor:publish --tag=laravel-assets --force` after every Composer command.
-Nothing to remember.
+That single command is enough, and so is a `composer install` on a server: the panel is always served from the
+installed package version.
 
-If an application removed that script from its `composer.json`, republish by hand instead:
+### If you published the view before 1.0
+
+A view under `resources/views/vendor/api-dock` keeps loading its JavaScript and CSS from `public/vendor/api-dock`,
+and nothing refreshes those files automatically any more. Move to the new view. If you never changed it, delete
+your copy, or overwrite it:
 
 ```bash
-php artisan vendor:publish --tag=api-dock-assets --force
+php artisan vendor:publish --tag=api-dock-views --force
 ```
 
-The asset URL is fingerprinted with the file's own modification time, so a republished file reaches the
-browser immediately — no cache busting of your own is needed.
+If you did change it, replace its two asset tags by hand:
+
+```blade
+{{-- in <head>, instead of <link rel="stylesheet" ...> --}}
+{{ \Lvntr\ApiDock\ApiDockServiceProvider::css() }}
+
+{{-- at the end of <body>, instead of <script defer ...> --}}
+{{ \Lvntr\ApiDock\ApiDockServiceProvider::js() }}
+```
+
+Until you do, republish the files after every update with
+`php artisan vendor:publish --tag=api-dock-assets --force`. That tag and `ApiDockServiceProvider::assetUrl()` keep
+working throughout 1.x. Once no view uses them, `public/vendor/api-dock` can be deleted.
 
 Composer caches the repository's tag list per project. When a freshly released version stays invisible, run
 `composer clear-cache` and update again.
@@ -121,11 +135,31 @@ If you published the config file, `composer update` does not touch it. New **top
 package defaults automatically, but a key added inside an existing group — anything under `try_it`, for
 example — does not, because the merge is one level deep. After a release that adds configuration, compare your
 `config/api-dock.php` with `vendor/lvntr/api-dock/config/api-dock.php` and copy over what is missing. The same
-applies to a view you overrode under `resources/views/vendor/api-dock`: it keeps its old markup, including the
-asset tags, until you reconcile it yourself.
+applies to a view you overrode under `resources/views/vendor/api-dock`: it keeps its old markup until you
+reconcile it yourself.
 
-Until version 1.0 a minor bump may change behaviour. Read the release notes for the tag you are moving to
+From 1.0 on, a breaking change needs a new major version. Read the release notes for the tag you are moving to
 before rolling it out.
+
+## Content Security Policy
+
+The panel is one inline `<style>` and one inline `<script>`. If your application sends a CSP header, give both a
+nonce from the middleware that builds the header:
+
+```php
+use Illuminate\Support\Facades\Vite;
+use Lvntr\ApiDock\ApiDockServiceProvider;
+
+ApiDockServiceProvider::cspNonce(Vite::useCspNonce());
+```
+
+Call it on every request, with a fresh nonce each time. The policy needs at least these sources for the panel:
+
+```
+script-src 'nonce-...'; style-src 'nonce-...'; font-src data:; connect-src 'self'
+```
+
+`font-src data:` is required because the fonts are embedded in the CSS. Without it the icons do not show.
 
 ## Before you deploy
 

@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.0.0] - 2026-12-26
+
+### Added
+
+- **The panel is served from the installed package.** The page carries its JavaScript, CSS and fonts inline, so `public/vendor/api-dock` is no longer needed and a `composer install` on a server can no longer leave the panel on an old bundle, or without one. `ApiDockServiceProvider::css()` and `ApiDockServiceProvider::js()` return the two elements and throw an error naming the file when it cannot be read.
+- **CSP nonce support.** `ApiDockServiceProvider::cspNonce($nonce)` puts a nonce on the panel's `<style>` and `<script>` elements. The policy also needs `font-src data:`, because the fonts are embedded in the CSS.
+
+### Changed
+
+- **An application that published the view should move to the new one.** A view published before 1.0 still loads `public/vendor/api-dock`, and nothing refreshes those files automatically any more. Publish the view again with `--tag=api-dock-views --force`, or replace its two asset tags as described in the README.
+- **Fonts ship as woff2 only, embedded in `api-dock.css`.** The eot, ttf, svg and woff files are gone from the build.
+
+### Deprecated
+
+- **`ApiDockServiceProvider::assetUrl()` and the `api-dock-assets` publish tag.** The package itself no longer uses them. Both keep working throughout 1.x.
+
+### Removed
+
+- **The `laravel-assets` publish registration.** Laravel's skeleton runs that tag after `composer update` only, not after `composer install`, so it never kept a server's copy current.
+
+### Fixed
+
+- **The README no longer claims that the panel's assets are republished after every Composer command.**
+
 ## [0.0.10] - 2026-12-25
 
 ### Security

@@ -20,7 +20,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>{{ config('app.name', 'Laravel') }} · API Dock</title>
-    <link rel="stylesheet" href="{{ \Lvntr\ApiDock\ApiDockServiceProvider::assetUrl('api-dock.css') }}">
+    {{ \Lvntr\ApiDock\ApiDockServiceProvider::css() }}
 </head>
 <body>
     <div
@@ -39,6 +39,6 @@
         data-profile-lifetime-minutes="{{ \Lvntr\ApiDock\Support\AuthProfileStore::persistenceTtl() }}"
         @endif
     ></div>
-    <script defer src="{{ \Lvntr\ApiDock\ApiDockServiceProvider::assetUrl('api-dock.js') }}"></script>
+    {{ \Lvntr\ApiDock\ApiDockServiceProvider::js() }}
 </body>
 </html>
